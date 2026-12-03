@@ -7,18 +7,9 @@
     // Your database: `npm run setup` creates it and fills in the id.
     { "binding": "DB", "database_name": "fewchat", "database_id": "ae73bff4-d31e-486b-a9f8-c7345084de20" }
   ],
-  // Workers AI: Deepgram/Whisper transcribe voice notes (src/media.ts).
-  "ai": { "binding": "AI" },
-  // Autopilot sends run here: typing pauses outlast the ~30s a webhook's waitUntil gets, a queue job has minutes.
-  // `npm run setup` creates the queue.
-  "queues": {
-    "producers": [{ "binding": "SEND_QUEUE", "queue": "fewchat-send" }],
-    "consumers": [{ "queue": "fewchat-send", "max_batch_size": 10, "max_batch_timeout": 1 }]
-  },
-  // Real-time Inbox: one Durable Object holds the open tabs' WebSockets and gets pinged on every change (src/live.ts).
-  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "LiveHub" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveHub"] }],
-  // Every minute: draft replies for threads that went quiet, send due autopilot drafts, expire stale ones.
+  // Arsitektur $0 (Workers Free + D1 saja): antrean kirim tinggal di D1 (send_queue, src/outbox.ts), inbox live
+  // lewat polling /admin/live/poll (src/dashboard.ts), tanpa Queue, tanpa Durable Object, tanpa Workers AI.
+  // Every minute: draft replies for threads that went quiet, send due autopilot drafts from the D1 outbox, expire stale ones.
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     // The link your automations send as {{SKOOL_LINK}}: any link of yours (Settings in the console can change it later).
@@ -36,12 +27,7 @@
     "META_IG_APP_ID": "REPLACE_INSTAGRAM_APP_ID",
     // Unified login only: the login configuration's id (API setup with Unified login → Configure your app). Empty = the
     // older Instagram login. Setup fills it in.
-    "META_LOGIN_CONFIG_ID": "",
-    // Which AI answers DMs when autopilot is on (docs/AI.md): "anthropic" (default), "nim", or "groq".
-    "AI_PROVIDER": "anthropic",
-    // Chat model for each alternative provider; empty = the built-in default (src/brain.ts).
-    "AI_MODEL_NIM": "",
-    "AI_MODEL_GROQ": ""
+    "META_LOGIN_CONFIG_ID": ""
   }
   // Passwords and keys never go in this file. They live in .env, and `npm run setup` stores them encrypted in the
   // Worker: INBOUND_SECRET, ADMIN_PASSWORD, META_VERIFY_TOKEN, META_APP_SECRET (the App secret; an older app's Instagram app secret); optional

@@ -22,7 +22,6 @@ const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown
 function makeEnv(over: Partial<Env> = {}): Env {
   return {
     DB: makeD1(),
-    AI: {} as Ai,
     ANTHROPIC_API_KEY: "k",
     MANYCHAT_API_KEY: "",
     INBOUND_SECRET: "s",

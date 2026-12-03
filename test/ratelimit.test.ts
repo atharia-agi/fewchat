@@ -23,7 +23,6 @@ function makeEnv(): Env {
     INBOUND_SECRET: "s",
     ADMIN_PASSWORD: "pw",
     REVIEW_PASSWORD: "rv",
-    AI: {} as Ai,
     SKOOL_LINK: "https://www.skool.com/your-community/about",
     AUTOPILOT: "false",
     REPLY_DELAY_MIN_S: "60",

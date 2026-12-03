@@ -13,6 +13,7 @@ import worker from "../src/index";
 import { hmacHex, parseWebhook, type MetaEvent } from "../src/meta";
 import { handleAdminPost } from "../src/admin";
 import { autopilotDelayMs, draftFor, pace, runSendJobs, sendDraft, tick, typingMs, type Env, type SendJob } from "../src/setter";
+import { drainOutbox } from "../src/outbox";
 
 const ME = "17840000000000001";
 const LEAD = "990011";
@@ -20,12 +21,9 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 const T0 = 1_800_000_000_000;
 
-const aiRun = vi.fn();
-
 function makeEnv(over: Partial<Env> = {}): Env {
   return {
     DB: makeD1(),
-    AI: { run: aiRun } as unknown as Ai,
     ANTHROPIC_API_KEY: "test",
     MANYCHAT_API_KEY: "",
     INBOUND_SECRET: "s",
@@ -63,6 +61,7 @@ const echo = (text: string, mid: string, at: number, app_id: string | null = nul
 });
 const lead = async (env: Env) => (await db.getLead(env.DB, LEAD))!;
 const drafts = async (env: Env) => (await env.DB.prepare(`SELECT * FROM drafts ORDER BY id`).all<db.Draft>()).results;
+const queued = async (env: Env) => (await env.DB.prepare(`SELECT * FROM send_queue ORDER BY id`).all<{ id: number; payload: string; status: string; attempts: number; next_at: number }>()).results;
 const sentTexts = () => sends.map((s) => s.text);
 
 let sends: { to: string; text: string }[] = [];
@@ -72,7 +71,6 @@ let onSend: ((text: string, mid: string) => Promise<void>) | null = null;
 beforeEach(() => {
   sends = [];
   onSend = null;
-  aiRun.mockReset();
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -202,6 +200,7 @@ describe("auto-pause on manual reply", () => {
     await inbound(env, "is there times for group calls", T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN); // cron drain mengirim antrean D1
     expect(sentTexts()).toEqual(["lemme double check that for u"]);
     expect(await lead(env)).toMatchObject({ status: "paused", paused_reason: "handoff", followup_due_at: null });
     expect(await waiting()).toBe(1); // still on the Dashboard's handoff list and dotted in the Inbox
@@ -212,6 +211,7 @@ describe("auto-pause on manual reply", () => {
     vi.mocked(decide).mockResolvedValue({ action: "reply", bubbles: ["tue and thu 4-5pm central on zoom"], stage: "pitch", note: "" });
     await tick(env, T0 + 11 * MIN);
     await tick(env, T0 + 12 * MIN);
+    await drainOutbox(env, T0 + 12 * MIN);
     expect(sentTexts()).toEqual(["lemme double check that for u", "tue and thu 4-5pm central on zoom"]);
     expect(await waiting()).toBe(0);
 
@@ -281,6 +281,7 @@ describe("follow-ups", () => {
     expect(vi.mocked(decide).mock.calls.at(-1)?.[3]).toBe(FOLLOW_UP_ASK);
     const sentAt = T0 + 3 * HOUR + 2 * MIN;
     await tick(env, sentAt); // sends it, and nothing doubles
+    await drainOutbox(env, sentAt);
     expect(await drafts(env)).toHaveLength(2);
     expect((await drafts(env))[1].status).toBe("sent");
 
@@ -290,6 +291,7 @@ describe("follow-ups", () => {
     const second = (await drafts(env))[2];
     expect(second.action).toBe("follow_up");
     await tick(env, due + MIN); // sends the second
+    await drainOutbox(env, due + MIN);
     expect((await lead(env)).followup_due_at).toBeNull(); // two is the max
     await tick(env, T0 + 19 * HOUR);
     expect(await drafts(env)).toHaveLength(3);
@@ -358,9 +360,11 @@ describe("follow-ups", () => {
     await inbound(env, "hey", T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN);
     vi.mocked(decide).mockResolvedValue({ action: "reply", bubbles: ["u still around?"], stage: "lead", note: "" });
     await tick(env, T0 + 2 * MIN + 3 * HOUR);
     await tick(env, T0 + 3 * MIN + 3 * HOUR);
+    await drainOutbox(env, T0 + 3 * MIN + 3 * HOUR);
     expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?", "u still around?"]);
   });
 });
@@ -374,6 +378,7 @@ describe("autopilot", () => {
     const [d] = await drafts(env);
     expect(d.send_after! - T0 - MIN).toBeLessThanOrEqual(5_000);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN);
     expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?"]);
     expect((await lead(env)).disclosed_at).toBeNull();
 
@@ -381,6 +386,7 @@ describe("autopilot", () => {
     await inbound(env, "i run a gym", T0 + 3 * MIN);
     await tick(env, T0 + 4 * MIN);
     await tick(env, T0 + 5 * MIN);
+    await drainOutbox(env, T0 + 5 * MIN);
     expect(sentTexts()).not.toContain(DISCLOSURE);
     expect(sentTexts().at(-1)).toBe("sick");
   });
@@ -515,7 +521,7 @@ describe("voice notes and images", () => {
     expect(looked).toEqual(["story:s1", "post:p1", "post:reel.mp4", "post:page"]);
   });
 
-  it("gives a voice note the webhook missed another go before the next draft", async () => {
+  it("leaves a voice note the webhook missed untranscribed (no speech model bound anymore)", async () => {
     const env = await connected();
     await inbound(env, "[voice note]", Date.now(), "m1");
     await env.DB.prepare(`UPDATE messages SET attachments = ?1 WHERE mid = 'm1'`).bind(JSON.stringify([{ type: "audio", url: VOICE }])).run();
@@ -528,14 +534,11 @@ describe("voice notes and images", () => {
           : new Response("<html>", { headers: { "Content-Type": "text/html" } }),
       ),
     );
-    aiRun.mockResolvedValue({ results: { channels: [{ alternatives: [{ transcript: "yo whats good, i edit for 3 clients" }] }] } });
     await enrichPending(env, LEAD, Date.now());
-    expect((await db.history(env.DB, LEAD))[0].text).toBe('[voice note] "yo whats good, i edit for 3 clients"');
-    expect(aiRun.mock.calls[0][0]).toBe("@cf/deepgram/nova-3");
-    expect(aiRun.mock.calls[0][1]).toMatchObject({ audio: { contentType: "video/mp4" } });
+    expect((await db.history(env.DB, LEAD))[0].text).toBe("[voice note]");
   });
 
-  it("transcribes voice notes and describes images with Claude vision via the webhook (Whisper when Nova-3 has nothing)", async () => {
+  it("describes images with Claude vision via the webhook, and leaves voice notes untranscribed", async () => {
     const env = await connected({ AUTOPILOT: "false" }); // media only; autopilot's fast path would wait out its real 5s burst
     const apiBodies: { messages: { content: { type: string; source?: { type: string; media_type: string; data: string } }[] }[] }[] = [];
     vi.stubGlobal(
@@ -562,7 +565,6 @@ describe("voice notes and images", () => {
         return Response.json({});
       }),
     );
-    aiRun.mockResolvedValue({ text: " yo i run a med spa and want more clients " });
     const body = JSON.stringify({
       object: "instagram",
       entry: [
@@ -585,17 +587,14 @@ describe("voice notes and images", () => {
     await worker.fetch(req, env, ctx);
     await Promise.all(pending);
 
-    expect(aiRun.mock.calls[0][0]).toBe("@cf/deepgram/nova-3");
-    expect(aiRun).toHaveBeenCalledWith("@cf/openai/whisper-large-v3-turbo", { audio: "AQID" });
     const image = apiBodies[0].messages[0].content[0];
     expect(image).toEqual({ type: "image", source: { type: "base64", media_type: "image/png", data: "BAUG" } });
     const [m] = await db.history(env.DB, LEAD);
-    expect(m.text).toBe('[voice note] "yo i run a med spa and want more clients" [image] "A screenshot of an Instagram reel with 2M views." check this');
+    expect(m.text).toBe('[voice note] [image] "A screenshot of an Instagram reel with 2M views." check this');
   });
 
-  it("keeps the placeholder when the media can't be fetched or Whisper fails", async () => {
+  it("keeps the placeholder when the media can't be fetched", async () => {
     const env = await connected();
-    aiRun.mockRejectedValue(new Error("whisper down"));
     vi.stubGlobal("fetch", vi.fn(async () => new Response("gone", { status: 404 })));
     expect(await describeImage("k", IMAGE)).toBeNull();
     const { enrichInbound } = await import("../src/fastpath");
@@ -650,6 +649,7 @@ describe("AI on for one thread (master switch off)", () => {
     await tick(env, T0 + 2 * MIN);
     expect(decide).toHaveBeenCalledTimes(1);
     await tick(env, T0 + 2 * MIN + 10_000);
+    await drainOutbox(env, T0 + 2 * MIN + 10_000);
     expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?"]);
     expect(sends.every((s) => s.to === LEAD)).toBe(true);
   });
@@ -696,6 +696,7 @@ describe("threads Manychat owns", () => {
     await inbound(env, "hey", T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN);
     expect(mc).toEqual([{ subscriber_id: 547383862, texts: ["yooo", "whats ur biz rn?"] }]);
     expect((await lead(env)).mc_id).toBe("547383862");
     expect((await drafts(env))[0].status).toBe("sent");
@@ -715,6 +716,7 @@ describe("threads Manychat owns", () => {
     );
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN);
     await handleEcho(env.DB, echo("whats ur biz rn?", "mc-echo-2", T0 + 2 * MIN + 900));
     const { results } = await env.DB.prepare(`SELECT text, mid FROM messages WHERE role = 'bot' ORDER BY text`).all<{ text: string; mid: string }>();
     expect(results).toEqual([
@@ -794,6 +796,7 @@ describe("human pacing", () => {
       await inbound(env, "hey", T0);
       await tick(env, T0 + MIN);
       await tick(env, T0 + 2 * MIN);
+      await drainOutbox(env, T0 + 2 * MIN);
       expect(log).toEqual(["mark_seen", "typing_on", "text:yooo", "typing_on", "text:whats ur biz rn?"]);
       expect(naps).toHaveLength(3); // the read pause + one typing pause per bubble
       expect(typingMs("yooo", 0.5)).toBe(1000);
@@ -805,8 +808,7 @@ describe("human pacing", () => {
   });
 
   it("the fast path marks seen during the burst wait, types while the model writes, and counts that toward bubble 1", async () => {
-    const jobs: SendJob[] = [];
-    const env = await connected({ AUTOPILOT: "true", TYPING: "true", SEND_QUEUE: { send: async (j: SendJob) => void jobs.push(j) } as unknown as Queue<SendJob> });
+    const env = await connected({ AUTOPILOT: "true", TYPING: "true" });
     const log: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -827,14 +829,16 @@ describe("human pacing", () => {
     expect(naps[0]).toBeGreaterThanOrEqual(2000); // seen after 2-4s
     expect(naps[0] + naps[1]).toBe(5000); // the burst wait runs on underneath
     expect(naps[2]).toBeGreaterThanOrEqual(1000); // then a beat before typing
-    expect(jobs).toHaveLength(1);
-    expect(jobs[0].typing_at).toBeGreaterThan(0);
+    const rows = await queued(env);
+    expect(rows).toHaveLength(1); // the fast path enqueues into the D1 outbox
+    const job = JSON.parse(rows[0].payload) as SendJob;
+    expect(job.typing_at).toBeGreaterThan(0);
 
     const real = pace.sleep;
     const typed: number[] = [];
     pace.sleep = async (ms) => void typed.push(ms);
     try {
-      await runSendJobs(env, [{ ...jobs[0], typing_at: Date.now() - 30_000 }]); // the model took longer than the typing
+      await runSendJobs(env, [{ ...job, typing_at: Date.now() - 30_000 }]); // the model took longer than the typing
       expect(log.slice(3)).toEqual(["typing_on", "text:yooo"]); // no second "seen", no read pause
       expect(typed).toEqual([0]);
     } finally {
@@ -856,11 +860,13 @@ describe("human pacing", () => {
     };
     try {
       await replySoon(env, LEAD, "m1", async () => {});
+      await drainOutbox(env);
       expect(sentTexts()).toEqual(["u drop in raw footage and claude cuts it"]);
       const [first] = await drafts(env);
       expect(first.status).toBe("sent");
       expect(JSON.parse(first.bubbles)).toEqual(["u drop in raw footage and claude cuts it"]);
       await replySoon(env, LEAD, "m2", async () => {});
+      await drainOutbox(env);
       expect(sentTexts()).toEqual(["u drop in raw footage and claude cuts it", "its 75 a month"]);
     } finally {
       pace.sleep = real;
@@ -874,6 +880,7 @@ describe("human pacing", () => {
     vi.mocked(decide).mockResolvedValue({ action: "react", bubbles: [], stage: "closed", note: "wrapped, they said thanks" });
     await inbound(env, "I appreciate it", Date.now(), "m-thanks");
     await replySoon(env, LEAD, "m-thanks", async () => {});
+    await drainOutbox(env);
     expect(bodies).toEqual([{ recipient: { id: LEAD }, sender_action: "react", payload: { message_id: "m-thanks", reaction: "❤️" } }]);
     expect((await drafts(env))[0]).toMatchObject({ action: "react", status: "sent" });
     expect((await env.DB.prepare(`SELECT reactions FROM messages WHERE mid = 'm-thanks'`).first<{ reactions: string }>())?.reactions).toBe('{"you":"❤️"}');
@@ -902,13 +909,13 @@ describe("human pacing", () => {
   });
 
   it("a batch of send jobs types and sends for different leads at the same time", async () => {
-    const jobs: SendJob[] = [];
-    const env = await connected({ AUTOPILOT: "true", TYPING: "true", SEND_QUEUE: { send: async (j: SendJob) => void jobs.push(j) } as unknown as Queue<SendJob> });
+    const env = await connected({ AUTOPILOT: "true", TYPING: "true" });
     await inbound(env, "hey", T0);
     await db.recordInbound(env.DB, { subscriber_id: "other", username: "o", first_name: "Ola", text: "yo", mid: "o1" }, T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + MIN + 10_000);
-    expect(jobs).toHaveLength(2);
+    const rows = await queued(env);
+    expect(rows).toHaveLength(2);
     const real = pace.sleep;
     let typing = 0;
     let most = 0;
@@ -918,7 +925,7 @@ describe("human pacing", () => {
       typing--;
     };
     try {
-      await runSendJobs(env, jobs);
+      await runSendJobs(env, rows.map((r) => JSON.parse(r.payload) as SendJob));
     } finally {
       pace.sleep = real;
     }
@@ -926,16 +933,18 @@ describe("human pacing", () => {
     expect(sends.filter((x) => x.to === "other")).toHaveLength(2);
   });
 
-  it("fresh due drafts go to the send queue; the job sends once and a duplicate job does nothing", async () => {
-    const jobs: SendJob[] = [];
-    const env = await connected({ AUTOPILOT: "true", SEND_QUEUE: { send: async (j: SendJob) => void jobs.push(j) } as unknown as Queue<SendJob> });
+  it("fresh due drafts go to the D1 outbox; the drain sends once and a second drain does nothing", async () => {
+    const env = await connected({ AUTOPILOT: "true" });
     await inbound(env, "hey", T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + MIN + 10_000);
     expect(sentTexts()).toEqual([]);
-    expect(jobs).toHaveLength(1);
-    await runSendJobs(env, [jobs[0], jobs[0]]);
+    expect(await queued(env)).toHaveLength(1); // enqueue kedua (dedupe) tidak menambah baris
+    await drainOutbox(env, T0 + MIN + 10_000);
     expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?"]);
+    expect((await queued(env))[0].status).toBe("sent");
+    await drainOutbox(env, T0 + MIN + 10_000);
+    expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?"]); // tidak ada duplikat
   });
 });
 
@@ -983,6 +992,7 @@ describe("a send that dies mid-reply", () => {
     expect(dead.status).toBe("superseded");
     expect(fresh).toMatchObject({ action: "reply", status: "pending" });
     await tick(env, T0 + 13 * MIN);
+    await drainOutbox(env, T0 + 13 * MIN);
     expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?"]);
   });
 });
@@ -1020,6 +1030,7 @@ describe("lead magnet that didn't come through", () => {
     await inbound(env, "bro i am on pc", T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN);
     expect(vi.mocked(decide).mock.calls[0][5]).toBe("WHOP: DFY AI automation guide");
     expect(sentTexts()).toEqual(["all good heres the guide", `${guide}\nhttps://whop.com/start/?code=OWNER`]);
   });
@@ -1038,6 +1049,7 @@ describe("lead magnet that didn't come through", () => {
     await inbound(env, "Hey wanna send me over that voice agent", T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN);
     expect(vi.mocked(decide).mock.calls[0][5]).toBeNull();
     expect(vi.mocked(decide).mock.calls[0][7]).toBe("# Live community facts");
     expect(vi.mocked(decide).mock.calls[0][6]).toEqual([{ id: 3, name: "AGENT: AI receptionist build", urls: [repo, "https://loom.com/share/abc"] }]);
@@ -1050,6 +1062,7 @@ describe("lead magnet that didn't come through", () => {
     await inbound(env, "hey", T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
+    await drainOutbox(env, T0 + 2 * MIN);
     expect(vi.mocked(decide).mock.calls[0][5]).toBeNull();
     expect(sentTexts()).toEqual(["yo"]);
   });

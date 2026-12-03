@@ -11,7 +11,6 @@ const T0 = 1_800_000_000_000;
 function makeEnv(): Env {
   return {
     DB: makeD1(),
-    AI: {} as Ai,
     ANTHROPIC_API_KEY: "k",
     MANYCHAT_API_KEY: "",
     INBOUND_SECRET: "s",

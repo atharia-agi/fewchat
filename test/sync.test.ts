@@ -14,7 +14,6 @@ const iso = (t: number) => new Date(t).toISOString().replace(".000Z", "+0000");
 function makeEnv(): Env {
   return {
     DB: makeD1(),
-    AI: {} as Ai,
     ANTHROPIC_API_KEY: "test",
     MANYCHAT_API_KEY: "",
     INBOUND_SECRET: "s",

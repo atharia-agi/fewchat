@@ -19,7 +19,6 @@ import { waitingLeads } from "./health";
 import { aiBlocker } from "./ready";
 import { listAudit } from "./audit";
 import { getConfig, saveConfig } from "./settings";
-import { ping } from "./live";
 import { sendDraft, type Env } from "./setter";
 import { icon, STAGE_COLOR } from "./theme";
 import { resolveThread, type MediaRow, type Resolved } from "./attachments";
@@ -552,12 +551,53 @@ async function liveStamp(env: Env, leadId: string | null, now: number): Promise<
   return [top?.m, top?.d, top?.s, lead ? `${lead.status}${lead.ai_on}${aiWorking(lead, now) ? "w" : ""}` : ""].join(":");
 }
 
-// The Inbox's client side. Live: polls the stamp every 3s while the tab is visible and, on a change, re-fetches the page
-// and swaps the list, messages and details in place (never the box you're typing in), keeping your scroll unless you
-// were at the bottom. Switching chats: a conversation starts loading when you hover or touch it, and a click swaps just
-// the thread and details panes (history kept), like Instagram; anything odd falls back to a normal page load.
-const INBOX_JS = `<script>(function(){var last=null,busy=false,again=false,cache={},ws=null,polled=0,soon=0;
-function stampUrl(){var m=location.pathname.match(/\\/admin\\/inbox\\/((?:g:)?\\d+)/);return "/admin/live"+(m?"?lead="+m[1]:"")}
+// Polling pengganti WebSocket Durable Object (arsitektur $0): event terbaru
+// dari D1 sejak `since` (epoch ms): pesan, draft, dan baris audit log.
+// Dibatasi 50 baris, terbaru dulu. Tab Inbox memanggil ini tiap 3 detik.
+export interface LiveEvent {
+  kind: "message" | "draft" | "audit";
+  id: number;
+  at: number; // ms
+  lead: string | null;
+  status: string | null;
+  text: string | null;
+}
+
+export async function livePoll(env: Env, since: number): Promise<{ events: LiveEvent[]; now: number }> {
+  const now = Date.now();
+  const from = Number.isFinite(since) && since > 0 ? since : now - 60_000;
+  const { results: msgs } = await env.DB.prepare(
+    `SELECT id, subscriber_id, created_at, NULL AS status, substr(text, 1, 200) AS text FROM messages WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT 50`,
+  )
+    .bind(from)
+    .all<{ id: number; subscriber_id: string; created_at: number; status: null; text: string }>();
+  const { results: drafts } = await env.DB.prepare(
+    `SELECT id, subscriber_id, created_at, status, NULL AS text FROM drafts WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT 50`,
+  )
+    .bind(from)
+    .all<{ id: number; subscriber_id: string; created_at: number; status: string; text: null }>();
+  const { results: audits } = await env.DB.prepare(
+    `SELECT id, subscriber_id, created_at, status, error AS text FROM audit_log WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT 50`,
+  )
+    .bind(from)
+    .all<{ id: number; subscriber_id: string; created_at: number; status: string; text: string | null }>();
+  const events: LiveEvent[] = [
+    ...msgs.map((m) => ({ kind: "message" as const, id: m.id, at: m.created_at, lead: m.subscriber_id, status: null, text: m.text })),
+    ...drafts.map((d) => ({ kind: "draft" as const, id: d.id, at: d.created_at, lead: d.subscriber_id, status: d.status, text: null })),
+    ...audits.map((a) => ({ kind: "audit" as const, id: a.id, at: a.created_at, lead: a.subscriber_id, status: a.status, text: a.text })),
+  ]
+    .sort((a, b) => b.at - a.at || b.id - a.id)
+    .slice(0, 50);
+  return { events, now };
+}
+
+// The Inbox's client side. Live: polls /admin/live/poll every 3s while the tab is visible and, on any new event,
+// re-fetches the page and swaps the list, messages and details in place (never the box you're typing in), keeping
+// your scroll unless you were at the bottom. Switching chats: a conversation starts loading when you hover or touch
+// it, and a click swaps just the thread and details panes (history kept), like Instagram; anything odd falls back to
+// a normal page load.
+const INBOX_JS = `<script>(function(){var last=null,busy=false,again=false,cache={},polled=0,soon=0,seen=0;
+function pollUrl(){var m=location.pathname.match(/\\/admin\\/inbox\\/((?:g:)?\\d+)/);return "/admin/live/poll?since="+seen+(m?"&lead="+m[1]:"")}
 function parse(h){return new DOMParser().parseFromString(h,"text/html")}
 function swap(sel,d,keep){var a=document.querySelector(sel),b=d.querySelector(sel);if(!a||!b||a.innerHTML===b.innerHTML||a.contains(document.activeElement))return false;
 var bottom=a.scrollHeight-a.scrollTop-a.clientHeight<80,top=a.scrollTop;a.innerHTML=b.innerHTML;a.scrollTop=keep&&bottom?a.scrollHeight:top;return true}
@@ -566,10 +606,8 @@ function pull(){fetch(location.href,{credentials:"same-origin",headers:{"X-Inbox
 var d=parse(h);swap(".convs",d,false);swap(".ib-side",d,false);var th=document.querySelector(".th-head form"),nh=d.querySelector(".th-head form");if(th&&nh)th.innerHTML=nh.innerHTML;
 if(!document.querySelector(".msgs .pending")&&swap(".msgs",d,true))ready(document.querySelector(".msgs"))}).finally(function(){busy=false;if(again){again=false;now()}})}
 function now(){if(busy){again=true;return}busy=true;pull()}
-function sock(){try{ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/admin/live/ws")}catch(e){ws=null;return}
-ws.onmessage=function(e){if(e.data==="pong")return;clearTimeout(soon);soon=setTimeout(now,100)};ws.onclose=function(){ws=null;setTimeout(sock,2000)}}
-function tick(){if(document.hidden||busy)return;if(ws&&ws.readyState===1&&Date.now()-polled<15000)return;polled=Date.now();fetch(stampUrl(),{credentials:"same-origin"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(!j)return;
-if(last!==null&&j.v!==last){busy=true;pull()}last=j.v}).catch(function(){})}
+function tick(){if(document.hidden||busy)return;polled=Date.now();fetch(pollUrl(),{credentials:"same-origin"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(!j||!j.events)return;
+seen=j.now;if(j.events.length){clearTimeout(soon);soon=setTimeout(now,100)}}).catch(function(){})}
 function load(href){var c=cache[href];if(c&&Date.now()-c.t<15000)return c.p;var p=fetch(href,{credentials:"same-origin",headers:{"X-Inbox":"panes"}}).then(function(r){if(!r.ok)throw r;return r.text()});
 cache[href]={t:Date.now(),p:p};p.catch(function(){delete cache[href]});return p}
 function conv(e){var a=e.target.closest&&e.target.closest("a.conv");return a&&a.origin===location.origin?a:null}
@@ -584,7 +622,6 @@ document.addEventListener("mouseover",function(e){var a=conv(e);if(a)load(a.href
 document.addEventListener("touchstart",function(e){var a=conv(e);if(a)load(a.href)},{passive:true});
 document.addEventListener("click",function(e){var a=conv(e);if(!a||e.defaultPrevented||e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();open(a.href,true)});
 window.addEventListener("popstate",function(){open(location.href,false)});
-sock();setInterval(function(){if(ws&&ws.readyState===1)ws.send("ping")},25000);
 setInterval(tick,3000);document.addEventListener("visibilitychange",function(){if(!document.hidden)now()});tick()})()</script>`;
 
 // The AI is drafting (lock held) or a draft of its own is about to go or going out.
@@ -811,6 +848,7 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
   if (pathname === "/admin/help" && req.method === "GET") return helpPage(env, who);
   if (pathname === "/admin/inbox" && req.method === "GET") return inboxPage(env, who, url.searchParams, now, null, req.headers.get("X-Inbox") === "panes");
   if (pathname === "/admin/live" && req.method === "GET") return Response.json({ v: await liveStamp(env, url.searchParams.get("lead"), now) });
+  if (pathname === "/admin/live/poll" && req.method === "GET") return Response.json(await livePoll(env, Number(url.searchParams.get("since") ?? 0)));
   // The master AI switch in the sidebar: one tap flips autopilot for every thread.
   if (pathname === "/admin/ai" && req.method === "POST") {
     if (who !== "admin") return forbidden;
@@ -909,6 +947,5 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
     const err = bubbles.length ? await manualReply(env, lead, bubbles, now, String(form.get("reply_to") ?? "") || undefined) : null;
     if (err) return back(["msg", err]);
   }
-  await ping(env, lead.subscriber_id); // your other open tabs and devices
   return back();
 }

@@ -1,15 +1,14 @@
-// What the lead sent, turned into text the setter can read: voice notes and videos are transcribed (Deepgram Nova-3 on
-// Workers AI, Whisper as the fallback), images, shared posts and the story they replied to are described by Claude
-// vision, shared posts and reels carry their caption (and a reel's audio when Instagram hands us the video). The result
-// goes right after the placeholder in the stored message, e.g. `[voice note] "<transcript>"`. Anything that fails keeps
-// the plain placeholder, and the next draft tries again (enrichPending).
+// What the lead sent, turned into text the setter can read: images, shared posts and the story they replied to are
+// described by Claude vision, shared posts and reels carry their caption (and a reel's audio when Instagram hands
+// us the video). Voice notes and videos are NOT transcribed anymore: the Workers AI binding is gone (arsitektur $0),
+// so they keep their plain placeholder and the AI answers from the text around them. The result goes right after the
+// placeholder in the stored message, e.g. `[image] "<description>"`. Anything that fails keeps the plain
+// placeholder, and the next draft tries again (enrichPending).
 
 import Anthropic from "@anthropic-ai/sdk";
 import type { Part, PartType } from "./attachments";
 import { meter, type Meter } from "./usage";
 
-const NOVA = "@cf/deepgram/nova-3"; // Instagram voice notes are HE-AAC in MP4, which Whisper can't decode
-const WHISPER = "@cf/openai/whisper-large-v3-turbo";
 const MAX_BYTES = 20 * 1024 * 1024;
 
 // Instagram's media links answer a request with no User-Agent (a Worker's default) with a redirect to a web page.
@@ -27,23 +26,11 @@ async function download(url: string): Promise<{ bytes: ArrayBuffer; type: string
 
 const b64 = (bytes: ArrayBuffer) => Buffer.from(bytes).toString("base64");
 
-type NovaOut = { results?: { channels?: { alternatives?: { transcript?: string }[] }[] } };
-
-async function hear(ai: Ai, file: { bytes: ArrayBuffer; type: string }): Promise<string | null> {
-  try {
-    const out = await (ai as unknown as { run: (model: string, input: unknown) => Promise<NovaOut> }).run(NOVA, { audio: { body: new Blob([file.bytes]).stream(), contentType: file.type || "audio/mp4" }, detect_language: true, smart_format: true });
-    const text = out.results?.channels?.[0]?.alternatives?.[0]?.transcript?.trim();
-    if (text) return text;
-  } catch (e) {
-    console.error("nova-3 failed, trying whisper:", e);
-  }
-  const out = (await ai.run(WHISPER, { audio: b64(file.bytes) })) as { text?: string };
-  return out.text?.trim() || null;
-}
-
-export async function transcribe(ai: Ai, url: string): Promise<string | null> {
-  const file = await download(url);
-  return file ? hear(ai, file) : null;
+// Voice notes and videos are not transcribed: no speech model is bound anymore (arsitektur $0, tanpa Workers AI).
+// Gagal dengan anggun: kembalikan null, placeholder `[voice note]` / `[video]` tetap apa adanya, jangan crash.
+export async function transcribe(_url: string): Promise<string | null> {
+  console.error("voice notes are not transcribed: no speech model is bound (Workers AI removed)");
+  return null;
 }
 
 const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
@@ -86,27 +73,27 @@ async function see(apiKey: string, file: { bytes: ArrayBuffer; type: string }, l
   return text || null;
 }
 
-// Whatever a URL turns out to be: a picture is described, a video or audio is transcribed, anything else (a web page) is
-// nothing we can read.
+// Whatever a URL turns out to be: a picture is described, anything else (a web page, a video, a voice note) is
+// nothing we can read without a speech model bound.
 export async function inspect(env: MediaEnv, url: string, look: Look): Promise<string | null> {
   const file = await download(url);
   if (!file) return null;
-  // Reading pictures is Claude's job: without a key they keep their bare [image] label (voice notes still transcribe).
+  // Reading pictures is Claude's job: without a key they keep their bare [image] label. Voice notes and videos keep
+  // their placeholder: no speech model is bound anymore.
   if (file.type.startsWith("image/")) return env.ANTHROPIC_API_KEY ? see(env.ANTHROPIC_API_KEY, file, look, env.DB && meter(env.DB, "image")) : null;
-  if (file.type.startsWith("video/") || file.type.startsWith("audio/")) return hear(env.AI, file);
+  if (file.type.startsWith("video/") || file.type.startsWith("audio/")) return transcribe(url);
   return null;
 }
 
 export interface MediaEnv {
-  AI: Ai;
   ANTHROPIC_API_KEY: string;
   DB?: D1Database; // logs what each image read cost
 }
 export interface Senses {
   listen: (url: string) => Promise<string | null>;
-  look: (url: string, look: Look) => Promise<string | null>; // a picture described, a video's speech transcribed
+  look: (url: string, look: Look) => Promise<string | null>; // a picture described (video/voice: nothing readable)
 }
-export const senses = (env: MediaEnv): Senses => ({ listen: (url) => transcribe(env.AI, url), look: (url, look) => inspect(env, url, look) });
+export const senses = (env: MediaEnv): Senses => ({ listen: (url) => transcribe(url), look: (url, look) => inspect(env, url, look) });
 
 const TAG: Partial<Record<PartType, string>> = {
   audio: "[voice note]",

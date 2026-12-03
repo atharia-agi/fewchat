@@ -26,7 +26,6 @@ function makeEnv(): Env {
     INBOUND_SECRET: "s",
     ADMIN_PASSWORD: "pw",
     REVIEW_PASSWORD: "rv",
-    AI: {} as Ai,
     SKOOL_LINK: LINK,
     AUTOPILOT: "true", // the AI is on (autopilot) or off; off drafts nothing
     REPLY_DELAY_MIN_S: "60",

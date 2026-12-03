@@ -26,7 +26,6 @@ function makeEnv(over: Partial<Env> = {}): Env {
     INBOUND_SECRET: "s",
     ADMIN_PASSWORD: "pw",
     REVIEW_PASSWORD: "rv",
-    AI: {} as Ai,
     SKOOL_LINK: LINK,
     AUTOPILOT: "true", // the AI is on (autopilot) or off; off drafts nothing
     REPLY_DELAY_MIN_S: "60",
@@ -153,7 +152,8 @@ describe("settings", () => {
       await p;
     };
     await run(); // drafts with send_after = now
-    await run(); // sends
+    await run(); // enqueues into the D1 outbox (the drain step races the tick step in the same run)
+    await run(); // drain sends
     expect(sent).toHaveLength(1);
   });
 });

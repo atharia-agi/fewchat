@@ -8,6 +8,7 @@ import { authorized, splitBubbles } from "../src/admin";
 import * as db from "../src/db";
 import { fillLink, parseInbound } from "../src/manychat";
 import { sendDelayMs, sendDraft, tick, type Env } from "../src/setter";
+import { drainOutbox } from "../src/outbox";
 
 const T0 = 1_800_000_000_000;
 const MIN = 60_000;
@@ -15,7 +16,6 @@ const MIN = 60_000;
 function makeEnv(over: Partial<Env> = {}): Env {
   return {
     DB: makeD1(),
-    AI: {} as Ai,
     ANTHROPIC_API_KEY: "test",
     MANYCHAT_API_KEY: "mc",
     INBOUND_SECRET: "s",
@@ -114,6 +114,7 @@ describe("tick", () => {
 
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN); // no new lead message: no second draft
+    await drainOutbox(env, T0 + 2 * MIN); // cron drain mengirim antrean D1
     expect(decide).toHaveBeenCalledTimes(1);
     const history = vi.mocked(decide).mock.calls[0][2];
     expect(history.map((m) => m.text)).toEqual(["hey", "saw ur reel"]);
@@ -195,6 +196,7 @@ describe("tick", () => {
     await db.recordInbound(env.DB, inbound("hey"), Date.now());
     await tick(env, Date.now() + MIN);
     await tick(env, Date.now() + 2 * MIN); // autopilot sends it, Manychat refuses
+    await drainOutbox(env, Date.now() + 2 * MIN);
     const d = await db.getDraft(env.DB, 1);
     expect(d?.status).toBe("failed");
     expect(d?.error).toContain("3011");

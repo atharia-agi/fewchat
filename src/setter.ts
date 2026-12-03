@@ -12,7 +12,7 @@ import { fillTracked, leadMagnet, liveMagnets } from "./links";
 import { liveKnowledge } from "./learn";
 import { aiBlocker } from "./ready";
 import { customerLine } from "./roster";
-import { ping } from "./live";
+import { enqueueSend } from "./outbox";
 import { enrichPending } from "./media";
 import { findByIgId, sendBubbles } from "./manychat";
 import { metaBusy, metaHeld, midKey, otherLoginMid, react, refreshToken, senderAction, sendText, unifiedToken } from "./meta";
@@ -20,7 +20,6 @@ import { meter } from "./usage";
 
 export interface Env {
   DB: D1Database;
-  AI: Ai; // Workers AI: Whisper for voice notes
   ANTHROPIC_API_KEY: string;
   NIM_API_KEY?: string; // AI provider NIM (NVIDIA): OpenAI-compatible chat API
   GROQ_API_KEY?: string; // AI provider Groq: OpenAI-compatible chat API
@@ -46,8 +45,6 @@ export interface Env {
   SKOOL_AUTH_TOKEN?: string;
   ALERT_TOPIC?: string; // ntfy.sh topic for phone alerts (src/health.ts) // The owner's Skool auth_token cookie (one-year JWT): reads new members for join matching
   TYPING?: string; // "true": autopilot sends show seen + typing and pause per bubble
-  SEND_QUEUE?: Queue<SendJob>; // autopilot sends run as queue jobs (typing pauses outlast a webhook's waitUntil)
-  LIVE?: DurableObjectNamespace; // real-time Inbox: open tabs' WebSockets (src/live.ts)
 }
 
 export interface SendJob {
@@ -166,7 +163,6 @@ export async function draftFor(env: Env, lead: db.Lead, now: number, mode: "repl
   const provider = resolveProvider(env);
   if (!provider) return null;
   if (!(await lockLead(env.DB, lead.subscriber_id, now))) return null;
-  await ping(env, lead.subscriber_id); // the Inbox shows the AI typing
   try {
     await enrichPending(env, lead.subscriber_id, now).catch((e) => console.error(`media catch-up for ${lead.subscriber_id}:`, e));
     const thread = await db.history(env.DB, lead.subscriber_id, HISTORY);
@@ -216,7 +212,6 @@ export async function draftFor(env: Env, lead: db.Lead, now: number, mode: "repl
     return draft;
   } finally {
     await unlockLead(env.DB, lead.subscriber_id);
-    await ping(env, lead.subscriber_id);
   }
 }
 
@@ -294,7 +289,6 @@ export async function sendDraft(env: Env, draft: db.Draft, now: number, edited?:
     .bind(draft.id, JSON.stringify(bubbles))
     .run();
   if (disclose) await env.DB.prepare(`UPDATE leads SET disclosed_at = ?2 WHERE subscriber_id = ?1`).bind(lead.subscriber_id, now).run();
-  await ping(env, draft.subscriber_id);
   if (draft.action === "stop" || draft.action === "react") await db.setLeadStatus(env.DB, draft.subscriber_id, "done");
   else if (bubbles.length && (draft.action === "reply" || draft.action === "follow_up")) await scheduleFollowUp(env.DB, lead, draft, now);
 }
@@ -380,13 +374,14 @@ export async function tick(env: Env, now: number): Promise<void> {
   )
     .bind(now)
     .all<db.Draft>();
-  // Fresh ones go to the queue (typing pauses); a draft still pending 90s past due (lost job) is sent right here.
+  // Fresh ones go to the D1 outbox (typing pauses outlast a webhook's waitUntil, and the cron drain sends them);
+  // a draft still pending 90s past due (lost job) is sent right here.
   // An AI reply that meets Meta's rate limit fails like any failed send (delivery problems on Home): holding it would
   // age it into settleStuckSends' race and could send it twice.
   for (const draft of due) {
     // One draft throwing (a bad link fill, a token read) never stops the rest of the pass.
     try {
-      if (env.SEND_QUEUE && draft.send_after! > now - 90_000) await env.SEND_QUEUE.send({ draft_id: draft.id });
+      if (draft.send_after! > now - 90_000) await enqueueSend(env, { draft_id: draft.id }, now);
       else await sendDraft(env, draft, now, undefined, { auto: true });
     } catch (e) {
       await logError(env.DB, "send draft", `draft ${draft.id}`, e, now);
@@ -420,20 +415,21 @@ async function settleStuckSends(env: Env, now: number): Promise<void> {
       if (draft.action === "stop") await db.setLeadStatus(env.DB, lead.subscriber_id, "done");
       else if (draft.action === "reply" || draft.action === "follow_up") await scheduleFollowUp(env.DB, lead, draft, now);
     }
-    await ping(env, draft.subscriber_id);
   }
 }
 
-// Queue consumer: one autopilot send per job, a batch's jobs side by side (each types for seconds, and one lead
+// Outbox consumer: one autopilot send per job, a batch's jobs side by side (each types for seconds, and one lead
 // shouldn't wait on another's typing). The send claims the draft, so a job that lost the race does nothing.
-export async function runSendJobs(env: Env, jobs: SendJob[]): Promise<void> {
+// `now` is the drain's clock (real time in production); threading it through keeps send times and follow-up
+// bookings on the same clock as the claim.
+export async function runSendJobs(env: Env, jobs: SendJob[], now = Date.now()): Promise<void> {
   await Promise.all(
     jobs.map(async (job) => {
       const draft = await db.getDraft(env.DB, job.draft_id);
       if (draft?.status !== "pending") return;
       const lead = await db.getLead(env.DB, draft.subscriber_id);
       if (!lead || !sendable(lead, draft)) return;
-      await sendDraft(env, draft, Date.now(), undefined, { auto: true, typingAt: job.typing_at }).catch((e) => logError(env.DB, "send job", `draft ${job.draft_id}`, e));
+      await sendDraft(env, draft, now, undefined, { auto: true, typingAt: job.typing_at }).catch((e) => logError(env.DB, "send job", `draft ${job.draft_id}`, e));
     }),
   );
 }

@@ -26,10 +26,8 @@ import { refreshMoves } from "./moves";
 import { refreshCommunity } from "./community";
 import { learnFromHandoffs } from "./learn";
 import { reconcileComments } from "./reconcile";
-import { runSendJobs, tick, type Env, type SendJob } from "./setter";
-import { ping } from "./live";
-
-export { LiveHub } from "./live";
+import { tick, type Env } from "./setter";
+import { drainOutbox } from "./outbox";
 
 async function handleMeta(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
@@ -50,7 +48,6 @@ async function handleMeta(req: Request, env: Env, ctx: ExecutionContext): Promis
     if (!other) return new Response("bad signature", { status: 401 });
     const taps = token ? parsePostbacks(JSON.parse(raw)) : [];
     for (const pb of taps) await handlePostback(env, token!, pb, Date.now());
-    ctx.waitUntil(Promise.all(taps.map((pb) => ping(env, pb.lead_id))));
     return new Response("ok (the other login)");
   }
   await webhookSeen(env.DB, Date.now()); // so a silent webhook can be noticed (src/health.ts)
@@ -67,10 +64,8 @@ async function handleMeta(req: Request, env: Env, ctx: ExecutionContext): Promis
   };
   for (const c of parseComments(payload)) await safe("comment", c.comment_id, () => handleComment(env.DB, token, env.SKOOL_LINK, c, Date.now()));
   const signals = flowSignals(payload);
-  const touched = new Set<string>();
   for (const ev of parseWebhook(payload)) {
     await safe("inbound", ev.lead_id, async () => {
-      touched.add(ev.lead_id);
       if (ev.kind === "echo") {
         await handleEcho(env.DB, ev);
         return;
@@ -94,8 +89,6 @@ async function handleMeta(req: Request, env: Env, ctx: ExecutionContext): Promis
   for (const [mid, parts] of parseParts(payload)) await safe("parts", mid, () => saveParts(env.DB, mid, parts));
   for (const [mid, to] of parseReplies(payload)) await safe("reply-to", mid, () => saveReplyTo(env.DB, mid, to));
   for (const u of parseMessageUpdates(payload)) await safe("update", u.mid, () => applyUpdate(env.DB, u, Date.now()));
-  for (const pb of parsePostbacks(payload)) touched.add(pb.lead_id);
-  ctx.waitUntil(Promise.all([...touched].map((lead) => ping(env, lead)))); // open Inbox tabs update now
   // Read receipts: the Opened count on Send Message cards.
   for (const r of parseReads(payload)) await safe("read", r.lead_id, () => handleRead(env.DB, r));
   return new Response("ok");
@@ -378,7 +371,6 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
       }
       if (pathname === "/admin/password") return Response.redirect(`${new URL(req.url).origin}/admin/dashboard`, 302);
       if (pathname.startsWith("/admin/media/")) return mediaRoute(env.DB, req, pathname, who === "review", Date.now(), env.TOKEN_ENCRYPTION_KEY);
-      if (pathname === "/admin/live/ws") return env.LIVE ? env.LIVE.get(env.LIVE.idFromName("inbox")).fetch(req) : new Response("live updates off", { status: 501 });
       const e = await withSettings(env);
       if (pathname.startsWith("/admin/flows")) return req.method === "POST" ? flowsAdminPost(e, req, pathname, who) : flowsPage(e, req, pathname, who);
       if (pathname.startsWith("/admin/automations/") && req.method === "POST") return flowsAdminPost(e, req, pathname, who);
@@ -396,18 +388,13 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
 export default {
   fetch: guarded,
 
-  async queue(batch: MessageBatch<SendJob>, env: Env): Promise<void> {
-    await login(env);
-    await runSendJobs(await withSettings(env), batch.messages.map((m) => m.body));
-    batch.ackAll();
-  },
-
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       Promise.all([withSettings(env), login(env)]).then(([e]) =>
         // Each step on its own: one failing never stops the rest, and five failures in a row text the owner.
         Promise.all([
           cronStep(e, "setter", Date.now(), () => tick(e, Date.now())),
+          cronStep(e, "send outbox", Date.now(), () => drainOutbox(e, Date.now())), // D1 outbox: kirim antrean autopilot (pengganti Queue)
           cronStep(e, "flow delays", Date.now(), () => runDueFlows(e, Date.now())),
           cronStep(e, "resume", Date.now(), () => resumeInbound(e, Date.now())), // DMs and taps a database restart cut off
           // While Meta's rate limit holds (or the budget is nearly used), what can wait does; see RATE_LIMITED in src/meta.ts.
@@ -430,4 +417,4 @@ export default {
       ),
     );
   },
-} satisfies ExportedHandler<Env, SendJob>;
+} satisfies ExportedHandler<Env>;

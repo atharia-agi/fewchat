@@ -7,7 +7,8 @@ import { getToken } from "./tokens";
 import { logError } from "./health";
 import { enrichText, pendingMedia, senses } from "./media";
 import { senderAction, type MetaEvent } from "./meta";
-import { draftFor, sendable, sendDraft, type Env } from "./setter";
+import { draftFor, type Env } from "./setter";
+import { enqueueSend } from "./outbox";
 
 // Long enough for "hey" + "saw ur reel" to land as one burst, short enough to stay inside 30s with the model call.
 export const BURST_MS = 5_000;
@@ -45,11 +46,8 @@ export async function replySoon(env: Env, leadId: string, mid: string, sleep = p
   const draft = await draftFor(env, now, typingAt); // already answered (the owner, a flow): no draft
   if (!(JSON.parse(draft?.bubbles ?? "[]") as string[]).length) await cue("typing_off"); // nothing to say (a heart, handoff, flag)
   if (!draft?.send_after) return;
-  if (env.SEND_QUEUE) return void (await env.SEND_QUEUE.send({ draft_id: draft.id, typing_at: token ? typingAt : undefined }));
-  await sleep(Math.max(0, draft.send_after - Date.now()));
-  const fresh = await db.getLead(env.DB, leadId);
-  if (!fresh || !sendable(fresh, draft)) return;
-  await sendDraft(env, draft, Date.now(), undefined, { auto: true, typingAt: token ? typingAt : undefined });
+  // Ke antrean D1: jeda ketik lebih panjang dari sisa waitUntil webhook, dan cron drain yang mengirimnya.
+  return void (await enqueueSend(env, { draft_id: draft.id, typing_at: token ? typingAt : undefined }, Date.now()));
 }
 
 export async function afterInbound(env: Env, ev: MetaEvent): Promise<void> {

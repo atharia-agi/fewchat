@@ -217,8 +217,7 @@ function build(c) {
   let w = readFileSync(at("templates", "wrangler.jsonc"), "utf8");
   w = w
     .replace('"name": "fewchat"', `"name": ${ts(name)}${c.cloudflare_account_id ? `,\n  "account_id": ${ts(c.cloudflare_account_id)}` : ""}`)
-    .replace('"database_name": "fewchat"', `"database_name": ${ts(name)}`)
-    .replaceAll('"queue": "fewchat-send"', `"queue": ${ts(`${name}-send`)}`);
+    .replace('"database_name": "fewchat"', `"database_name": ${ts(name)}`);
   if (c.database_id) w = w.replace("REPLACE_D1_DATABASE_ID", c.database_id);
   if (c.instagram_app_id) w = w.replace("REPLACE_INSTAGRAM_APP_ID", c.instagram_app_id);
   if (c.login === "unified") w = w.replace('"META_LOGIN_CONFIG_ID": ""', `"META_LOGIN_CONFIG_ID": ${ts(c.login_config_id || "REPLACE_LOGIN_CONFIG_ID")}`);
@@ -351,19 +350,6 @@ function ensureDatabase(c) {
   c.database_id = created.uuid;
   ok(`Created your database "${name}"`);
 }
-function ensureQueue(c) {
-  if (LOCAL) return;
-  const name = `${c.worker_name}-send`;
-  const r = wrangler(["queues", "create", name]);
-  if (r.ok) return ok(`Created the send queue "${name}"`);
-  if (/already (exists|taken)|11009/i.test(r.out)) return ok(`Send queue "${name}" is there`);
-  throw fail([
-    `Cloudflare didn't create the send queue "${name}":`,
-    `      ${reason(r.out)}`,
-    "If it says queues aren't on your plan: open dash.cloudflare.com → Workers & Pages → Plans, switch to Workers Paid ($5 a month), then run `npm run setup` again.",
-  ]);
-}
-
 // One SQL statement against the database, as rows. Never printed.
 function sql(c, query) {
   const r = wrangler(["d1", "execute", c.worker_name, LOCAL ? "--local" : "--remote", "--json", "--command", query]);
@@ -448,12 +434,7 @@ async function deploy(c, label) {
     wrangler(["deploy"], { show: true });
     r = wrangler(["deploy"]);
   }
-  if (!r.ok) {
-    const hints = [];
-    if (/verify your email|email.*verif/i.test(r.out)) hints.push("Cloudflare wants your email address verified first: click the link in the email it sent you, then run `npm run setup` again.");
-    if (/durable objects|paid plan|10097|plan/i.test(r.out)) hints.push("If this mentions your plan: dash.cloudflare.com → Workers & Pages → Plans → Workers Paid ($5 a month), then run `npm run setup` again.");
-    throw fail([`Putting FewChat live failed (${label}):`, `      ${reason(r.out)}`, ...hints]);
-  }
+  if (!r.ok) throw fail([`Putting FewChat live failed (${label}):`, `      ${reason(r.out)}`]);
   const url = r.out.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i)?.[0] ?? null;
   return url;
 }
@@ -742,7 +723,7 @@ async function setup() {
     return;
   }
 
-  step("Your Cloudflare account", "Cloudflare runs FewChat for you. Setting up and trying it is free; real use needs Workers Paid, $5 a month.");
+  step("Your Cloudflare account", "Cloudflare runs FewChat for you, on the free tier: Workers Free + D1, no paid plan needed.");
   await signIn(c);
   if (!c.url && workerExists(c.worker_name) && !flag("replace")) {
     throw fail([
@@ -753,11 +734,10 @@ async function setup() {
     ]);
   }
 
-  step("Database and send queue", "The database keeps your conversations and automations. The queue sends messages in order.");
+  step("Database", "The database keeps your conversations and automations. The send queue lives in it too (send_queue).");
   ensureDatabase(c);
   saveConfig(c);
   build(c);
-  ensureQueue(c);
   migrate(c);
 
   step("Passwords and keys", "Made on this computer, saved in .env, and stored encrypted in your Worker.");

@@ -230,7 +230,6 @@ describe("the Page is found and kept by the Worker", () => {
       INBOUND_SECRET: "s",
       ADMIN_PASSWORD: "pw",
       REVIEW_PASSWORD: "rv",
-      AI: {} as Ai,
       SKOOL_LINK: "https://example.com",
       AUTOPILOT: "false",
       REPLY_DELAY_MIN_S: "60",

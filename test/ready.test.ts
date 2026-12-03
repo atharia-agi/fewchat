@@ -16,7 +16,6 @@ const makeEnv = (over: Partial<Env> = {}): Env =>
     ADMIN_PASSWORD: "pw",
     REVIEW_PASSWORD: "rv",
     INBOUND_SECRET: "s",
-    AI: {} as Ai,
     SKOOL_LINK: "https://example.com",
     AUTOPILOT: "false",
     REPLY_DELAY_MIN_S: "2",
