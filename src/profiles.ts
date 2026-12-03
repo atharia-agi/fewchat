@@ -2,6 +2,7 @@
 // stored as images) and looked up again every few days, newest threads first, a batch per cron tick.
 
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { fetchProfile, metaBusy, unifiedToken } from "./meta";
 import type { Env } from "./setter";
 
@@ -22,7 +23,7 @@ export async function saveProfile(d1: D1Database, leadId: string, p: { username:
 }
 
 export async function refreshProfiles(env: Env, now: number): Promise<void> {
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   if (!token) return;
   const { results } = await env.DB.prepare(
     `SELECT subscriber_id FROM leads WHERE (profile_at IS NULL OR profile_at < ?1) AND members IS NULL ORDER BY COALESCE(last_at, created_at) DESC LIMIT ?2`,

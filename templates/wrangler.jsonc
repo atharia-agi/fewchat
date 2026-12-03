@@ -5,7 +5,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "d1_databases": [
     // Your database: `npm run setup` creates it and fills in the id.
-    { "binding": "DB", "database_name": "fewchat", "database_id": "REPLACE_D1_DATABASE_ID" }
+    { "binding": "DB", "database_name": "fewchat", "database_id": "ae73bff4-d31e-486b-a9f8-c7345084de20" }
   ],
   // Workers AI: Deepgram/Whisper transcribe voice notes (src/media.ts).
   "ai": { "binding": "AI" },
@@ -22,7 +22,7 @@
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     // The link your automations send as {{SKOOL_LINK}}: any link of yours (Settings in the console can change it later).
-    "SKOOL_LINK": "https://REPLACE_YOUR_LINK",
+    "SKOOL_LINK": "https://webiz.id",
     // Off until you've watched it on test threads; the console's AI switch flips it without a deploy.
     "AUTOPILOT": "false",
     // Autopilot send delay after drafting; capped at 5s anyway (Meta: automated replies within 30s).
@@ -36,9 +36,15 @@
     "META_IG_APP_ID": "REPLACE_INSTAGRAM_APP_ID",
     // Unified login only: the login configuration's id (API setup with Unified login → Configure your app). Empty = the
     // older Instagram login. Setup fills it in.
-    "META_LOGIN_CONFIG_ID": ""
+    "META_LOGIN_CONFIG_ID": "",
+    // Which AI answers DMs when autopilot is on (docs/AI.md): "anthropic" (default), "nim", or "groq".
+    "AI_PROVIDER": "anthropic",
+    // Chat model for each alternative provider; empty = the built-in default (src/brain.ts).
+    "AI_MODEL_NIM": "",
+    "AI_MODEL_GROQ": ""
   }
   // Passwords and keys never go in this file. They live in .env, and `npm run setup` stores them encrypted in the
   // Worker: INBOUND_SECRET, ADMIN_PASSWORD, META_VERIFY_TOKEN, META_APP_SECRET (the App secret; an older app's Instagram app secret); optional
-  // ANTHROPIC_API_KEY (the AI, reading photos), ALERT_TOPIC, SKOOL_AUTH_TOKEN, REVIEW_PASSWORD, MANYCHAT_API_KEY.
+  // ANTHROPIC_API_KEY (the AI, reading photos), NIM_API_KEY, GROQ_API_KEY, TOKEN_ENCRYPTION_KEY (encrypts the Instagram
+  // tokens in D1), ALERT_TOPIC, SKOOL_AUTH_TOKEN, REVIEW_PASSWORD, MANYCHAT_API_KEY.
 }

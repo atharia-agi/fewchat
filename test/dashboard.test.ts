@@ -115,6 +115,7 @@ describe("settings", () => {
       track_links: true,
       pause_on_manual_reply: false, // unchecked box
       auto_resume_hours: 6,
+      kill_switch: false,
     });
     const html = await (await worker.fetch(as("pw", "/admin/settings?saved=1"), env, ctx)).text();
     expect(html).toContain('value="https://www.skool.com/your-community"');

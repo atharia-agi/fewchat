@@ -9,6 +9,7 @@ import { esc, page, type Role } from "./admin";
 import type { Broadcast } from "./broadcast";
 import { NEXT_POST, type Trigger } from "./comments";
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { EDITOR_CSS, EDITOR_JS } from "./flow_editor";
 import { saveIceBreakers, saveMenu, testCode } from "./flows";
 import { dmKeywordOwner, dmWords, editorGraph, graphStats, loadGraph, publish, sanitize, STAGES, triggerCfg, triggersOf, validate, type Graph, type Node } from "./graph";
@@ -623,7 +624,7 @@ async function reachedContacts(env: Env, id: number, who: Role, set: ContactSet,
 }
 
 async function editorPage(env: Env, who: Role, t: Trigger & { draft: string | null }): Promise<Response> {
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   const media: Media[] = token ? await recentMedia(token).catch(() => []) : [];
   const stories: Story[] = token ? await recentStories(token).catch(() => []) : [];
   const { results: autos } = await env.DB.prepare(`SELECT * FROM triggers WHERE deleted_at IS NULL ORDER BY id`).all<Trigger>();
@@ -712,7 +713,7 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
   if (path === "/admin/flows/icebreakers" || path === "/admin/flows/menu") {
     const f = await req.formData();
     const kind = path.endsWith("menu") ? "menu" : "icebreakers";
-    const token = await db.getSetting(env.DB, "ig_token");
+    const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
     if (!token) return profilePage(env, who, kind, "Instagram isn't connected: open /auth/start first.");
     try {
       await (kind === "menu" ? saveMenu : saveIceBreakers)(env, token, str(f, "lines"));
@@ -784,7 +785,7 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
       // A 3-digit code: DM it to the account from anywhere and this automation (as it is in the editor) runs on you.
       const g = input?.graph ? sanitize(input.graph, triggerCfg(t)) : await editorGraph(env.DB, t);
       const code = await testCode(env.DB, id, g, now);
-      const token = await db.getSetting(env.DB, "ig_token");
+      const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
       const handle = token ? ((await fetchAccount(token).catch(() => null))?.username ?? null) : null;
       return json({ ok: true, code, handle, comment: g.trigger.source === "comment" });
     }

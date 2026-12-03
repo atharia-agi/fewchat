@@ -9,8 +9,11 @@
 import { markOutgoing } from "./autonomy";
 import { matches, type Trigger } from "./comments";
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { DB_BLIP, logError } from "./health";
 import { findByName, loadGraph, moreOf, publish, triggersOf, type ActionItem, type Bubble, type Graph, type MessageData, type Node, type QuickReply, type Rule, type Variant } from "./graph";
+import { logAudit } from "./audit";
+import { isKillSwitchOn } from "./killswitch";
 import { fillLink } from "./manychat";
 import { fetchProfile, graph, messagingOf, metaHeld, metaHeldUntil, midKey, RATE_LIMITED, senderAction, subscribe, type MetaEvent, type Routed } from "./meta";
 import { pace, type Env } from "./setter";
@@ -214,7 +217,11 @@ export async function sendFlowMessage(
     .first<{ id: number }>();
   const sendId = row!.id;
   const built = buildMessage(b, qrs, sendId, env.SKOOL_LINK);
-  const fail = (e: unknown) => env.DB.prepare(`UPDATE flow_sends SET status = 'failed', error = ?2 WHERE id = ?1`).bind(sendId, String(e)).run();
+  const channel = "comment_id" in recipient ? "comment_dm" : "flow";
+  const fail = async (e: unknown) => {
+    await env.DB.prepare(`UPDATE flow_sends SET status = 'failed', error = ?2 WHERE id = ?1`).bind(sendId, String(e)).run();
+    await logAudit(env.DB, { subscriber_id: leadId, trigger_id: triggerId, channel, status: "failed", error: String(e) }, now);
+  };
   let res: { recipient_id?: string; message_id: string };
   let text = built.text;
   // Its echo can beat our insert: park the text it will echo as ("[template]" for button cards) so autonomy.ts
@@ -245,6 +252,7 @@ export async function sendFlowMessage(
   await env.DB.prepare(`UPDATE flow_sends SET status = 'sent', mid = ?2, url = ?3, urls = ?4, subscriber_id = ?5 WHERE id = ?1`)
     .bind(sendId, res.message_id, built.url, Object.keys(built.urls).length ? JSON.stringify(built.urls) : null, lead_id)
     .run();
+  await logAudit(env.DB, { subscriber_id: lead_id, trigger_id: triggerId, channel, message_id: res.message_id, status: "sent" }, now);
   return { mid: res.message_id, text, lead_id };
 }
 
@@ -499,6 +507,12 @@ async function claim(d: D1Database, triggerId: number, lead: string, now: number
 }
 
 async function enter(env: FlowEnv, token: string, t: Trigger, lead: string, now: number, extra: Partial<Run>, via: string | null = null): Promise<Run | null> {
+  // Kill switch: no automatic flow starts while it is on. A test copy (negative id,
+  // started by the owner DMing a test code) is a manual test, not automation, and runs.
+  if (t.id >= 0 && (await isKillSwitchOn(env.DB))) {
+    await logAudit(env.DB, { subscriber_id: lead, trigger_id: t.id, channel: "flow", status: "held", error: "kill switch on" }, now);
+    return null;
+  }
   if (!(await claim(env.DB, t.id, lead, now, via))) return null;
   const run = await makeRun(env, token, t, lead, now, extra);
   const done = (status: string) => env.DB.prepare(`UPDATE flow_starts SET status = ?3 WHERE trigger_id = ?1 AND subscriber_id = ?2`).bind(t.id, lead, status).run();
@@ -535,6 +549,10 @@ export async function handleTap(env: FlowEnv, token: string, leadId: string, pay
   if (!tap) return false;
   const send = await env.DB.prepare(`SELECT * FROM flow_sends WHERE id = ?1 AND subscriber_id = ?2`).bind(Number(tap[2]), leadId).first<FlowSend>();
   if (!send) return false;
+  // Kill switch: a tap is a live request, but the flow messages after it are
+  // still automation, so they wait. Test sends (negative trigger ids) are the
+  // owner testing by hand, not automation, and still run.
+  if (send.trigger_id >= 0 && (await isKillSwitchOn(env.DB))) return false;
   const port = tap[1] === "n" ? "nx" : tap[3];
   if (!port) return false;
   // Each tap works once. A tap whose work never finished (done_at still empty well after it came in: the database
@@ -649,6 +667,9 @@ export const inboundFlow = (env: Env, token: string, ev: MetaEvent, sig: Signal 
 // Cron: DMs and taps whose automation the database cut off, and messages left "sending" by one.
 export async function resumeInbound(env: Env, now: number): Promise<number> {
   if (metaHeld(now)) return 0; // Meta's rate limit: they wait (src/meta.ts)
+  // Kill switch: pending automations stay pending and resume after it is off,
+  // instead of sending while the owner asked for silence.
+  if (await isKillSwitchOn(env.DB)) return 0;
   await env.DB.prepare(`UPDATE flow_sends SET status = 'failed', error = 'interrupted: the database restarted mid-send' WHERE status = 'sending' AND created_at < ?1`)
     .bind(now - 10 * 60_000)
     .run();
@@ -657,7 +678,7 @@ export async function resumeInbound(env: Env, now: number): Promise<number> {
     mid: string;
     flow_pending: string;
   }>();
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   let n = 0;
   for (const r of results) {
     const p = JSON.parse(r.flow_pending) as Pending;
@@ -679,12 +700,15 @@ export async function resumeInbound(env: Env, now: number): Promise<number> {
 // Cron: smart delays that are due. Cancelled when the lead has said anything since (they're in a live chat now).
 export async function runDueFlows(env: Env, now: number): Promise<void> {
   if (metaHeld(now)) return; // Meta's rate limit: they wait (src/meta.ts)
+  // Kill switch: parked smart delays and rate-limited messages stay scheduled
+  // and run after it is off, instead of sending while the owner asked for silence.
+  if (await isKillSwitchOn(env.DB)) return;
   // A batch a minute, so what a rate limit parked (parkLimited) doesn't all go out in the minute it lifts.
   const { results } = await env.DB.prepare(`SELECT * FROM flow_runs WHERE status = 'scheduled' AND run_at <= ?1 ORDER BY run_at, id LIMIT 100`)
     .bind(now)
     .all<{ id: number; trigger_id: number; subscriber_id: string; after_position: number; node_id: string | null; after_msg_id: number }>();
   if (!results.length) return;
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   for (const r of results) {
     const claimed = await env.DB.prepare(`UPDATE flow_runs SET status = 'done' WHERE id = ?1 AND status = 'scheduled'`).bind(r.id).run();
     if (!claimed.meta.changes) continue;

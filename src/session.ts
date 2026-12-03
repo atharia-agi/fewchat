@@ -4,6 +4,7 @@
 
 import { IG_HANDLE } from "./brand";
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { graph, hmacHex } from "./meta";
 import type { Env } from "./setter";
 import { FAVICON, LOGO } from "./theme";
@@ -33,7 +34,7 @@ export async function hasSession(req: Request, env: Env, now = Date.now()): Prom
 export async function ownerId(env: Env): Promise<string | null> {
   const cached = await db.getSetting(env.DB, "ig_account_id");
   if (cached) return cached;
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   if (!token) return null;
   const me = await graph<{ user_id: string }>(`/me?fields=user_id`, { headers: { Authorization: `Bearer ${token}` } });
   await db.setSetting(env.DB, "ig_account_id", me.user_id);

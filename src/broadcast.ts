@@ -15,7 +15,9 @@
 // a minute's sends fail. `scripts/fc.mjs broadcast` sets these up.
 
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { startFlow } from "./flows";
+import { isKillSwitchOn } from "./killswitch";
 import { alert, logError } from "./health";
 import type { Env } from "./setter";
 
@@ -76,8 +78,13 @@ async function stop(env: Env, id: number, status: "paused" | "done", note: strin
 }
 
 export async function runBroadcasts(env: Env, now: number): Promise<void> {
+  // Kill switch: a broadcast is automation, and it stops like everything else.
+  // (The import was here but the check was missing, so broadcasts kept sending
+  // while every other automatic send held.) Nothing is marked done or idle:
+  // the next minute picks up where it stopped.
+  if (await isKillSwitchOn(env.DB)) return;
   const { results } = await env.DB.prepare(`SELECT key, value FROM settings WHERE key LIKE 'broadcast:%'`).all<{ key: string; value: string }>();
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   for (const row of results) {
     const id = Number(row.key.slice("broadcast:".length));
     const b = JSON.parse(row.value) as Broadcast;

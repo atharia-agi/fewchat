@@ -10,6 +10,36 @@ import { icon } from "./theme";
 const PAGE = 50;
 const SCOPE = `(?1 = 'admin' OR l.test = 1) AND l.members IS NULL`;
 
+// CRM export: every lead as one CSV row, for the board or a spreadsheet.
+// Columns: id, username, name, funnel stage (opener, lead, qualify, pitch,
+// link_sent, joined, closed), status (active, paused, flagged, done), CRM
+// tags, first seen, last message, message count. Tags carry the CRM state:
+// lead-baru, warm, followup, menang, kalah (see CLAUDE.md). Admin only.
+export async function contactsExport(env: Env, who: Role): Promise<Response> {
+  const { results } = await env.DB.prepare(
+    `SELECT l.subscriber_id, l.username, l.first_name, l.stage, l.status, l.created_at, l.last_inbound_at,
+       (SELECT group_concat(t.tag, '; ') FROM lead_tags t WHERE t.subscriber_id = l.subscriber_id) AS tags,
+       (SELECT COUNT(*) FROM messages m WHERE m.subscriber_id = l.subscriber_id) AS messages
+     FROM leads l WHERE ${SCOPE} AND l.members IS NULL ORDER BY l.last_at DESC LIMIT 5000`,
+  )
+    .bind(who)
+    .all<{ subscriber_id: string; username: string | null; first_name: string | null; stage: string; status: string; created_at: number; last_inbound_at: number | null; tags: string | null; messages: number }>();
+  const cell = (v: string | number | null): string => {
+    const s = v == null ? "" : String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const iso = (ms: number | null) => (ms ? new Date(ms).toISOString() : "");
+  const lines = [
+    "subscriber_id,username,first_name,stage,status,tags,created_at,last_inbound_at,messages",
+    ...results.map((r) =>
+      [r.subscriber_id, r.username, r.first_name, r.stage, r.status, r.tags, iso(r.created_at), iso(r.last_inbound_at), r.messages].map(cell).join(","),
+    ),
+  ];
+  return new Response(lines.join("\r\n") + "\r\n", {
+    headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="fewchat-contacts.csv"' },
+  });
+}
+
 interface Row {
   subscriber_id: string;
   username: string | null;
@@ -74,7 +104,7 @@ export async function contactsPage(env: Env, who: Role, q: URLSearchParams): Pro
     "Contacts",
     `<div class="ct">${side}<div><div class="ct-bar"><form method="get" action="/admin/contacts" role="search">${tag ? `<input type="hidden" name="tag" value="${esc(tag)}">` : ""}
 <div class="srch">${icon("search", 16)}<input type="search" name="q" value="${esc(search)}" placeholder="Search by name or @username" aria-label="Search contacts"></div></form>
-<span>${total.toLocaleString("en-US")} ${total === 1 ? "contact" : "contacts"}${tag ? ` tagged ${esc(tag)}` : ""}</span></div>
+<span>${total.toLocaleString("en-US")} ${total === 1 ? "contact" : "contacts"}${tag ? ` tagged ${esc(tag)}` : ""}</span><a href="/admin/contacts/export.csv">Export CSV</a></div>
 <div class="ct-tbl"><div class="ct-h"><span>Name</span><span>Tags</span><span>Last message</span><span>First seen</span></div>${list || `<p class="none">${empty}</p>`}</div>${pager}</div></div>`,
     who,
     env,

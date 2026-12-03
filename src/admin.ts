@@ -3,6 +3,7 @@
 
 import { automationsBody } from "./admin_flows";
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { fetchAccount, recentMedia, type Media } from "./meta";
 import { hasSession } from "./session";
 import type { Env } from "./setter";
@@ -61,7 +62,7 @@ export async function me(env: Env, now = Date.now()): Promise<Me | null> {
   }
   if (cur && now - cur.at < ME_TTL_MS) return cur;
   try {
-    const token = await db.getSetting(env.DB, "ig_token");
+    const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
     if (!token) return cur;
     const a = await fetchAccount(token);
     if (typeof a?.username !== "string") return cur;
@@ -114,7 +115,7 @@ ${body}
 const mediaLabel = (m: Media) => `${(m.caption ?? "").replace(/\s+/g, " ").slice(0, 60) || "(no caption)"} · ${m.timestamp?.slice(0, 10) ?? ""}`;
 
 export async function automationsPage(env: Env, req: Request, who: Role): Promise<Response> {
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   const media: Media[] = token ? await recentMedia(token).catch(() => []) : [];
   const label = new Map(media.map((m) => [m.id, mediaLabel(m)]));
   const { results: comments } = await env.DB.prepare(

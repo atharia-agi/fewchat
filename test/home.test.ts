@@ -216,9 +216,9 @@ describe("the shell and its other pages", () => {
     await post({ autopilot: "true", skool_link: "https://example.com/a", track_links: "true", pause_on_manual_reply: "true", auto_resume_hours: "4", reply_delay_min_s: "1", reply_delay_max_s: "2" });
     const ai = await post({ section: "ai", auto_resume_hours: "9", reply_delay_min_s: "3", reply_delay_max_s: "5" });
     expect(ai.headers.get("Location")).toBe("https://x/admin/ai?saved=1");
-    expect(await getConfig(env)).toEqual({ autopilot: true, skool_link: "https://example.com/a", track_links: true, pause_on_manual_reply: false, auto_resume_hours: 9, reply_delay_min_s: 3, reply_delay_max_s: 5 });
+    expect(await getConfig(env)).toEqual({ autopilot: true, skool_link: "https://example.com/a", track_links: true, pause_on_manual_reply: false, auto_resume_hours: 9, reply_delay_min_s: 3, reply_delay_max_s: 5, kill_switch: false });
     const general = await post({ section: "general", skool_link: "https://example.com/b" });
     expect(general.headers.get("Location")).toBe("https://x/admin/settings?saved=1");
-    expect(await getConfig(env)).toEqual({ autopilot: true, skool_link: "https://example.com/b", track_links: false, pause_on_manual_reply: false, auto_resume_hours: 9, reply_delay_min_s: 3, reply_delay_max_s: 5 });
+    expect(await getConfig(env)).toEqual({ autopilot: true, skool_link: "https://example.com/b", track_links: false, pause_on_manual_reply: false, auto_resume_hours: 9, reply_delay_min_s: 3, reply_delay_max_s: 5, kill_switch: false });
   });
 });

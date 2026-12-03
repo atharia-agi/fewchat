@@ -5,7 +5,8 @@
 
 import { handleComment, NEXT_POST } from "./comments";
 import * as db from "./db";
-import { alert } from "./health";
+import { getToken } from "./tokens";
+import { alert, logError } from "./health";
 import { graph } from "./meta";
 import type { Env } from "./setter";
 
@@ -24,7 +25,7 @@ export async function syncComments(env: Env, now: number): Promise<number> {
   const last = Number((await db.getSetting(env.DB, "comments_sync_at")) ?? 0);
   if (now - last < EVERY_MS) return 0;
   await db.setSetting(env.DB, "comments_sync_at", String(now));
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   if (!token) return 0;
   // First run: start from now, so comments from before (handled by Manychat or nobody) are never DMed late.
   const since = Number((await db.getSetting(env.DB, "comments_watermark")) ?? 0);
@@ -47,25 +48,33 @@ export async function syncComments(env: Env, now: number): Promise<number> {
   let newest = since;
   let handled = 0;
   for (const mediaId of media) {
-    // Newest first: page until the comments are older than the watermark (a viral post can have hundreds in minutes).
-    let url: string | null = `/${mediaId}/comments?fields=id,text,timestamp,from&limit=50`;
-    for (let page = 0; url && page < 10; page++) {
-      const res: { data: RawComment[]; paging?: { next?: string } } = await graph(url, { headers: { Authorization: `Bearer ${token}` } });
-      let older = false;
-      for (const c of res.data) {
-        const at = Date.parse(c.timestamp ?? "");
-        if (!Number.isFinite(at) || at < from) {
-          older = true;
-          continue;
+    // One post's read failing (a deleted post, a Meta hiccup) never blocks the
+    // other posts, and the watermark only advances past posts that were read.
+    let mediaNewest = since;
+    try {
+      // Newest first: page until the comments are older than the watermark (a viral post can have hundreds in minutes).
+      let url: string | null = `/${mediaId}/comments?fields=id,text,timestamp,from&limit=50`;
+      for (let page = 0; url && page < 10; page++) {
+        const res: { data: RawComment[]; paging?: { next?: string } } = await graph(url, { headers: { Authorization: `Bearer ${token}` } });
+        let older = false;
+        for (const c of res.data) {
+          const at = Date.parse(c.timestamp ?? "");
+          if (!Number.isFinite(at) || at < from) {
+            older = true;
+            continue;
+          }
+          mediaNewest = Math.max(mediaNewest, at);
+          if (!c.from?.id || !c.text || c.from.id === me) continue; // our own public replies
+          const seen = await env.DB.prepare(`SELECT 1 FROM comments WHERE comment_id = ?1`).bind(c.id).first();
+          if (seen) continue;
+          await handleComment(env.DB, token, env.SKOOL_LINK, { comment_id: c.id, lead_id: c.from.id, username: c.from.username ?? null, media_id: mediaId, text: c.text }, now);
+          handled++;
         }
-        newest = Math.max(newest, at);
-        if (!c.from?.id || !c.text || c.from.id === me) continue; // our own public replies
-        const seen = await env.DB.prepare(`SELECT 1 FROM comments WHERE comment_id = ?1`).bind(c.id).first();
-        if (seen) continue;
-        await handleComment(env.DB, token, env.SKOOL_LINK, { comment_id: c.id, lead_id: c.from.id, username: c.from.username ?? null, media_id: mediaId, text: c.text }, now);
-        handled++;
+        url = !older && res.paging?.next ? res.paging.next.replace(/^https:\/\/graph\.instagram\.com\/v[\d.]+/, "") : null;
       }
-      url = !older && res.paging?.next ? res.paging.next.replace(/^https:\/\/graph\.instagram\.com\/v[\d.]+/, "") : null;
+      newest = Math.max(newest, mediaNewest);
+    } catch (e) {
+      await logError(env.DB, "comment sync", mediaId, e, now);
     }
   }
   await db.setSetting(env.DB, "comments_watermark", String(newest));

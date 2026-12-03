@@ -8,9 +8,22 @@ FewChat can answer DMs for you with Claude, in your own voice, from a script and
 
 ## Turn it on
 
-### 1. Get an Anthropic API key
+### 1. Get an API key for the provider you want
 
-Create an account at console.anthropic.com, add a payment method, and create a key under **API keys**. Open `.env` in this folder and paste it after `ANTHROPIC_API_KEY=`. Don't paste it anywhere else.
+FewChat can answer with Claude (Anthropic, the default), NVIDIA NIM, or Groq.
+Pick one with `AI_PROVIDER` in `.env` (`anthropic`, `nim`, or `groq`; default
+`anthropic`) and add only that provider's key, then run `npm run setup`:
+
+- **Anthropic:** `ANTHROPIC_API_KEY`, from console.anthropic.com → API keys.
+- **NIM:** `NIM_API_KEY`, from build.nvidia.com. The default model is
+  `meta/llama-3.3-70b-instruct`; override it with `AI_MODEL_NIM`.
+- **Groq:** `GROQ_API_KEY`, from console.groq.com. The default model is
+  `openai/gpt-oss-20b`; override it with `AI_MODEL_GROQ`.
+
+NIM and Groq speak the same OpenAI-compatible chat API, so they take the same
+script, knowledge, and transcript as Claude and answer the same JSON decision.
+The transcript is only sent to the provider when autopilot is on, exactly like
+Claude, and the AI stays off by default either way.
 
 ### 2. Write the script
 

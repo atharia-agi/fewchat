@@ -11,6 +11,7 @@ export interface Config {
   track_links: boolean; // {{SKOOL_LINK}} goes out as /l/<code> and clicks are logged
   pause_on_manual_reply: boolean; // read by the agent's auto-pause: a hand-sent DM pauses the AI on that thread
   auto_resume_hours: number; // ...and resumes it after this many hours (0 = stay paused)
+  kill_switch: boolean; // setting `kill_switch`: on stops every automatic outbound message (src/killswitch.ts)
 }
 
 export const KEYS = [
@@ -21,6 +22,7 @@ export const KEYS = [
   "track_links",
   "pause_on_manual_reply",
   "auto_resume_hours",
+  "kill_switch",
 ] as const;
 type Key = (typeof KEYS)[number];
 
@@ -39,13 +41,14 @@ export async function getConfig(env: Env): Promise<Config> {
     track_links: s.track_links === "true", // off until the owner turns it on
     pause_on_manual_reply: (s.pause_on_manual_reply ?? "true") === "true",
     auto_resume_hours: num(s.auto_resume_hours, 12),
+    kill_switch: s.kill_switch === "1" || s.kill_switch === "true", // off until the owner turns it on
   };
 }
 
 export async function saveConfig(db: D1Database, c: Config): Promise<void> {
   await db.batch(
     KEYS.map((k) =>
-      db.prepare(`INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(k, String(c[k])),
+      db.prepare(`INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(k, k === "kill_switch" ? (c[k] ? "1" : "0") : String(c[k])),
     ),
   );
 }

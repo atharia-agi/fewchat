@@ -157,7 +157,7 @@ describe("refused as too many new conversations", () => {
     await handleComment(env.DB, "tok", env.SKOOL_LINK, comment("c2"), T + 2 * MIN);
     expect(await tellRefused(env.DB, "tok", T + 3 * MIN)).toBe(2);
     expect(publicReplies()).toHaveLength(2);
-    expect(publicReplies()[0]).toMatch(/DM me AGENT/);
+    expect(publicReplies()[0]).toMatch(/DM saya AGENT/);
     expect(await tellRefused(env.DB, "tok", T + 4 * MIN)).toBe(0); // once per comment
 
     // When the retry gets through later, the normal reply goes out too.
@@ -242,7 +242,7 @@ describe("backlog of refused comments", () => {
     expect(await tellBacklog(e, "tok", T + 11 * MIN)).toBe(true);
     const replied = calls.filter((c) => c.url.includes("/replies?")).map((c) => c.url.split("/").at(-2)?.split("?")[0]);
     expect(replied).toEqual(["new", "mid"]);
-    expect(publicReplies()[0]).toMatch(/DM me AGENT/);
+    expect(publicReplies()[0]).toMatch(/DM saya AGENT/);
     expect(publicReplies()[0]).not.toEqual(publicReplies()[1]);
 
     // Instagram refuses a public reply: nothing more for 24 hours.

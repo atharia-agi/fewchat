@@ -6,6 +6,7 @@
 // Nothing is copied: once Instagram drops the media, the thread shows the placeholder text.
 
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { fetchMessage, graph, midKey } from "./meta";
 
 export type PartType =
@@ -420,7 +421,7 @@ async function pull(url: string | null | undefined, range: string | null): Promi
 
 // GET /admin/media/<message id>/<n>[/thumb]: the bytes of a message's nth part, fetched fresh from Instagram.
 // Range requests pass through so Safari can play video and voice notes.
-export async function mediaRoute(d1: D1Database, req: Request, pathname: string, reviewer: boolean, now = Date.now()): Promise<Response> {
+export async function mediaRoute(d1: D1Database, req: Request, pathname: string, reviewer: boolean, now = Date.now(), encKey?: string | null): Promise<Response> {
   const m = pathname.match(/^\/admin\/media\/(\d+)\/(\d+)(\/thumb)?$/);
   if (!m || req.method !== "GET") return new Response("not found", { status: 404 });
   const row = await d1
@@ -442,7 +443,7 @@ export async function mediaRoute(d1: D1Database, req: Request, pathname: string,
   let res = await pull(pick(partsOf(row, r)), range);
   if (!res && !r) {
     // Nothing fresh: ask Instagram once and remember the answer either way.
-    const token = await db.getSetting(d1, "ig_token");
+    const token = await getToken(d1, "ig_token", encKey);
     if (token) {
       try {
         r = await resolveOne(token, row.mid!);

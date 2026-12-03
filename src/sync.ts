@@ -8,6 +8,7 @@
 
 import { MSG_FIELDS, partsFromApi, saveParts, type ApiMessageDetail, type Part } from "./attachments";
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { fetchProfile, graph, midKey, unifiedToken } from "./meta";
 import { saveProfile } from "./profiles";
 import type { Env } from "./setter";
@@ -75,7 +76,7 @@ async function saveStep(env: Env, step: number, now: number): Promise<void> {
 }
 
 export async function syncRecent(env: Env, now: number): Promise<number> {
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   if (!token) return 0;
   let me = await db.getSetting(env.DB, ME_KEY);
   if (!me) {

@@ -3,6 +3,7 @@
 // answer within Meta's 30 seconds instead of waiting for the next cron. The cron still covers anything this misses.
 
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { logError } from "./health";
 import { enrichText, pendingMedia, senses } from "./media";
 import { senderAction, type MetaEvent } from "./meta";
@@ -28,7 +29,7 @@ export async function replySoon(env: Env, leadId: string, mid: string, sleep = p
     (await env.DB.prepare(`SELECT mid FROM messages WHERE subscriber_id = ?1 AND role = 'lead' ORDER BY id DESC LIMIT 1`).bind(leadId).first<{ mid: string | null }>())?.mid;
   const lead = await db.getLead(env.DB, leadId);
   if (!lead || (await db.isFriend(env.DB, lead))) return; // friends & family: not even "seen"
-  const token = env.TYPING === "true" && !lead?.mc_id ? await db.getSetting(env.DB, "ig_token") : null; // Manychat-routed: no indicators
+  const token = env.TYPING === "true" && !lead?.mc_id ? await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY) : null; // Manychat-routed: no indicators
   const cue = async (action: "mark_seen" | "typing_on" | "typing_off") => void (token && (await senderAction(token, leadId, action).catch(() => {})));
   const seen = 2000 + Math.random() * 2000;
   await sleep(seen);

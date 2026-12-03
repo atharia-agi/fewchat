@@ -1,7 +1,10 @@
 import { refreshProfiles } from "./profiles";
 import { syncRecent } from "./sync";
 import { DISCLOSE, DISCLOSURE, AUTOPILOT_MAX_DELAY_MS, clearOutgoing, leadsNeedingFollowUp, lockLead, markOutgoing, resumeManualPauses, scheduleFollowUp, unlockLead } from "./autonomy";
-import { decide, FOLLOW_UP_ASK, type Decision } from "./brain";
+import { decide, decideWithProvider, resolveProvider, FOLLOW_UP_ASK, type Decision } from "./brain";
+import { logAudit } from "./audit";
+import { isKillSwitchOn } from "./killswitch";
+import { getToken, setToken } from "./tokens";
 import { pruneMediaCache, saveReplyTo } from "./attachments";
 import * as db from "./db";
 import { logError } from "./health";
@@ -19,6 +22,12 @@ export interface Env {
   DB: D1Database;
   AI: Ai; // Workers AI: Whisper for voice notes
   ANTHROPIC_API_KEY: string;
+  NIM_API_KEY?: string; // AI provider NIM (NVIDIA): OpenAI-compatible chat API
+  GROQ_API_KEY?: string; // AI provider Groq: OpenAI-compatible chat API
+  AI_PROVIDER?: string; // "anthropic" (default) | "nim" | "groq"
+  AI_MODEL_NIM?: string; // NIM chat model, default meta/llama-3.3-70b-instruct
+  AI_MODEL_GROQ?: string; // Groq chat model, default openai/gpt-oss-20b
+  TOKEN_ENCRYPTION_KEY?: string; // AES-GCM key for Instagram tokens in D1 (src/tokens.ts)
   MANYCHAT_API_KEY: string;
   INBOUND_SECRET: string;
   ADMIN_PASSWORD: string;
@@ -72,7 +81,7 @@ async function deliver(
     await sendBubbles(env.MANYCHAT_API_KEY, lead.mc_id ?? lead.subscriber_id, bubbles);
     return bubbles.map(() => null);
   }
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   if (!token) throw new Error("instagram not connected: open /auth/start");
   const mids: string[] = [];
   try {
@@ -150,9 +159,12 @@ async function onlyOurs(env: Env, leadId: string, lastLeadId: number, after: { r
 }
 
 export async function draftFor(env: Env, lead: db.Lead, now: number, mode: "reply" | "follow_up" = "reply"): Promise<db.Draft | null> {
+  if (await isKillSwitchOn(env.DB)) return null; // kill switch: no new automatic drafts
   if (db.isGroup(lead.subscriber_id)) return null; // group chats: never
   if (await db.isFriend(env.DB, lead)) return null; // friends & family: never
   if (aiBlocker(env)) return null; // no script or no API key yet: nothing to draft with
+  const provider = resolveProvider(env);
+  if (!provider) return null;
   if (!(await lockLead(env.DB, lead.subscriber_id, now))) return null;
   await ping(env, lead.subscriber_id); // the Inbox shows the AI typing
   try {
@@ -169,7 +181,12 @@ export async function draftFor(env: Env, lead: db.Lead, now: number, mode: "repl
       if (done) return null;
     }
     const who = [lead.first_name, lead.username && `(@${lead.username})`].filter(Boolean).join(" ") || null; // both: the name says more about who they are
-    const decision = await decide(env.ANTHROPIC_API_KEY, who, thread, mode === "follow_up" ? FOLLOW_UP_ASK : undefined, await customerLine(env.DB, lead.subscriber_id), (await leadMagnet(env.DB, lead.subscriber_id))?.name ?? null, await liveMagnets(env.DB), await liveKnowledge(env.DB), meter(env.DB, mode, lead.subscriber_id));
+    // Anthropic goes through decide (the mocked seam in tests); NIM and Groq through
+    // the OpenAI-compatible path in decideWithProvider. Same transcript either way.
+    const decision =
+      provider.provider === "anthropic"
+        ? await decide(provider.apiKey, who, thread, mode === "follow_up" ? FOLLOW_UP_ASK : undefined, await customerLine(env.DB, lead.subscriber_id), (await leadMagnet(env.DB, lead.subscriber_id))?.name ?? null, await liveMagnets(env.DB), await liveKnowledge(env.DB), meter(env.DB, mode, lead.subscriber_id))
+        : await decideWithProvider(provider, who, thread, mode === "follow_up" ? FOLLOW_UP_ASK : undefined, await customerLine(env.DB, lead.subscriber_id), (await leadMagnet(env.DB, lead.subscriber_id))?.name ?? null, await liveMagnets(env.DB), await liveKnowledge(env.DB), meter(env.DB, mode, lead.subscriber_id));
     // The thread moved on while the model was thinking (lead typed, the owner answered): this draft is stale.
     if (mode === "follow_up") {
       const newest = await env.DB.prepare(`SELECT MAX(id) AS id FROM messages WHERE subscriber_id = ?1`).bind(lead.subscriber_id).first<{ id: number }>();
@@ -214,6 +231,13 @@ export async function sendDraft(env: Env, draft: db.Draft, now: number, edited?:
     await db.setDraftStatus(env.DB, draft.id, "expired");
     return;
   }
+  // Kill switch: an automatic draft never goes out while it is on. A hand send from
+  // the Inbox (opts.auto unset) is the owner, not automation, and still goes out.
+  if (opts.auto && (await isKillSwitchOn(env.DB))) {
+    await db.setDraftStatus(env.DB, draft.id, "failed", "kill switch on: automatic send held");
+    await logAudit(env.DB, { subscriber_id: draft.subscriber_id, channel: draft.action === "follow_up" ? "follow_up" : "autopilot", status: "held", error: "kill switch on" }, now);
+    return;
+  }
   const bubbles = edited ?? (JSON.parse(draft.bubbles) as string[]);
   const disclose = Boolean(DISCLOSE && opts.auto && bubbles.length && !lead.disclosed_at);
   if (bubbles.length) {
@@ -234,6 +258,7 @@ export async function sendDraft(env: Env, draft: db.Draft, now: number, edited?:
       mids = await deliver(env, lead, out, opts.replyTo, Boolean(opts.auto && env.TYPING === "true"), opts.typingAt, stop);
     } catch (e) {
       await db.setDraftStatus(env.DB, draft.id, "failed", String(e));
+      if (opts.auto) await logAudit(env.DB, { subscriber_id: draft.subscriber_id, channel: draft.action === "follow_up" ? "follow_up" : "autopilot", status: "failed", error: String(e) }, now);
       return;
     }
     if (mids.length < out.length) {
@@ -245,13 +270,15 @@ export async function sendDraft(env: Env, draft: db.Draft, now: number, edited?:
         ),
         env.DB.prepare(`UPDATE drafts SET status = ?2, bubbles = ?3 WHERE id = ?1`).bind(draft.id, said.length ? "sent" : "superseded", JSON.stringify(said)),
       ]);
-      if (opts.replyTo && mids[0] && !otherLoginMid(opts.replyTo, await db.getSetting(env.DB, "ig_token"))) await saveReplyTo(env.DB, mids[0], opts.replyTo);
+      if (opts.auto) for (let i = 0; i < mids.length; i++) await logAudit(env.DB, { subscriber_id: draft.subscriber_id, channel: draft.action === "follow_up" ? "follow_up" : "autopilot", message_id: mids[i], status: "sent" }, now);
+      if (opts.replyTo && mids[0] && !otherLoginMid(opts.replyTo, await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY))) await saveReplyTo(env.DB, mids[0], opts.replyTo);
       await clearOutgoing(env.DB, lead.subscriber_id, now);
       return;
     }
     await env.DB.batch(out.map((text, i) => recordSent(env, draft.subscriber_id, text, now, mids[i])));
+    if (opts.auto) for (let i = 0; i < out.length; i++) await logAudit(env.DB, { subscriber_id: draft.subscriber_id, channel: draft.action === "follow_up" ? "follow_up" : "autopilot", message_id: mids[i], status: "sent" }, now);
     // The first bubble went out quoting their message (deliver passes replyTo on it only); the echo may say so too.
-    if (opts.replyTo && mids[0] && !otherLoginMid(opts.replyTo, await db.getSetting(env.DB, "ig_token"))) await saveReplyTo(env.DB, mids[0], opts.replyTo);
+    if (opts.replyTo && mids[0] && !otherLoginMid(opts.replyTo, await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY))) await saveReplyTo(env.DB, mids[0], opts.replyTo);
     await clearOutgoing(env.DB, lead.subscriber_id, now);
   }
   if (draft.action === "react") {
@@ -286,7 +313,7 @@ function recordSent(env: Env, leadId: string, text: string, now: number, mid: st
 // ❤️ on one of their messages, through Instagram (Manychat's API can't react, so a Manychat-routed lead gets nothing).
 async function heart(env: Env, lead: db.Lead, messageId: number): Promise<void> {
   const row = await env.DB.prepare(`SELECT mid, reactions FROM messages WHERE id = ?1`).bind(messageId).first<{ mid: string | null; reactions: string | null }>();
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   if (!row?.mid || !token || lead.mc_id || env.TRANSPORT !== "meta" || otherLoginMid(row.mid, token)) return;
   await react(token, lead.subscriber_id, row.mid, "❤️");
   const rx = { ...(JSON.parse(row.reactions ?? "{}") as object), you: "❤️" };
@@ -295,10 +322,10 @@ async function heart(env: Env, lead: db.Lead, messageId: number): Promise<void> 
 
 // Long-lived Instagram tokens last 60 days; refresh weekly so it never lapses.
 async function keepTokenFresh(env: Env, now: number): Promise<void> {
-  const token = await db.getSetting(env.DB, "ig_token");
+  const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
   const at = Number((await db.getSetting(env.DB, "ig_token_at")) ?? 0);
   if (!token || now - at < TOKEN_REFRESH_MS || unifiedToken(token)) return; // a Unified login token can't be refreshed
-  await db.setSetting(env.DB, "ig_token", await refreshToken(token));
+  await setToken(env.DB, "ig_token", await refreshToken(token), env.TOKEN_ENCRYPTION_KEY);
   await db.setSetting(env.DB, "ig_token_at", String(now));
 }
 
@@ -357,8 +384,13 @@ export async function tick(env: Env, now: number): Promise<void> {
   // An AI reply that meets Meta's rate limit fails like any failed send (delivery problems on Home): holding it would
   // age it into settleStuckSends' race and could send it twice.
   for (const draft of due) {
-    if (env.SEND_QUEUE && draft.send_after! > now - 90_000) await env.SEND_QUEUE.send({ draft_id: draft.id });
-    else await sendDraft(env, draft, now, undefined, { auto: true });
+    // One draft throwing (a bad link fill, a token read) never stops the rest of the pass.
+    try {
+      if (env.SEND_QUEUE && draft.send_after! > now - 90_000) await env.SEND_QUEUE.send({ draft_id: draft.id });
+      else await sendDraft(env, draft, now, undefined, { auto: true });
+    } catch (e) {
+      await logError(env.DB, "send draft", `draft ${draft.id}`, e, now);
+    }
   }
 }
 

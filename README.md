@@ -203,7 +203,13 @@ Then run `npm run update` again. Git combines the two by itself and only stops a
 
 ## AI replies (beta)
 
-An optional assistant can answer DMs in your voice with Claude, from a script and facts you write. It's off by default, it can't be switched on until its script is written, and it's still a work in progress. How to turn it on: [docs/AI.md](docs/AI.md).
+An optional assistant can answer DMs in your voice with Claude, NVIDIA NIM, or Groq, from a script and facts you write. It's off by default, it can't be switched on until its script is written, and it's still a work in progress. How to turn it on: [docs/AI.md](docs/AI.md).
+
+## Kill switch and audit log
+
+- **Kill switch:** Settings in the console has a "Stop all automatic sends" switch. While it is on, no comment-to-DM, flow message, autopilot draft, broadcast, follow-up, or public fallback reply goes out. Replies you send by hand from the Inbox still go out. Turn it off and automations resume from new triggers.
+- **Audit log:** every automatic reply, held, or failed send is written to the `audit_log` table in D1. See it at `/admin/audit` or query it directly: [docs/AUDIT.md](docs/AUDIT.md).
+- **Token encryption:** add `TOKEN_ENCRYPTION_KEY` to `.env` (generate one with `openssl rand -base64 32`) and run `npm run setup`. Your Instagram tokens in D1 are then stored AES-GCM encrypted instead of plaintext. Old plaintext tokens are re-encrypted automatically the next time they are read.
 
 ## Instagram's rules
 

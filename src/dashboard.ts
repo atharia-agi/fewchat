@@ -5,16 +5,19 @@
 
 import { esc, page, type Role } from "./admin";
 import { helpPage, profilePage } from "./console_pages";
-import { contactsPage } from "./contacts";
+import { contactsExport, contactsPage } from "./contacts";
+import { getReconcileSummary, listDeadLetters } from "./reconcile";
 import { homePage } from "./home";
 import { STAGES } from "./brain";
 import * as db from "./db";
+import { getToken } from "./tokens";
 import { BASE_URL } from "./links";
 import { COMMUNITY, skoolLinkSql } from "./brand";
 import { midKey, react } from "./meta";
 import { flowChart } from "./flowchart";
 import { waitingLeads } from "./health";
 import { aiBlocker } from "./ready";
+import { listAudit } from "./audit";
 import { getConfig, saveConfig } from "./settings";
 import { ping } from "./live";
 import { sendDraft, type Env } from "./setter";
@@ -591,7 +594,7 @@ function aiWorking(lead: db.Lead, now: number): boolean {
 
 // ---------- Settings ----------
 
-type Toggle = "autopilot" | "track_links" | "pause_on_manual_reply";
+type Toggle = "autopilot" | "track_links" | "pause_on_manual_reply" | "kill_switch";
 const settingsBits = (c: Awaited<ReturnType<typeof getConfig>>) => {
   const sw = (k: Toggle) => `<label class="switch"><input type="checkbox" name="${k}" value="true"${c[k] ? " checked" : ""}><span></span></label>`;
   return {
@@ -626,10 +629,60 @@ ${sec(
     "Your link goes out as a short FewChat link, so you can see who opened it. Instagram's link preview is not counted. The message shows the FewChat address instead of the real one.",
   ),
 )}
+${sec(
+  "stop",
+  "Kill switch",
+  "Stop every automatic message at once",
+  opt(
+    "kill_switch",
+    "Stop all automatic sends",
+    "While this is on, no comment-to-DM, flow message, autopilot draft, broadcast, or follow-up goes out. Replies you send by hand from the Inbox still go out. Turn it off and automations resume from new triggers. Held sends are listed in the audit log.",
+  ) + `<div class="opt"><div><div class="t">Audit log</div><div class="d">Every automatic reply, held, or failed send, newest first.</div></div><a href="/admin/audit">Open audit log</a></div>`,
+)}
 </form>`,
     "admin",
     env,
     { actions: `<button id="save" form="set">${saved ? "Saved" : "Save"}</button>` },
+  );
+}
+
+// Audit log: every automatic reply, held, or failed send, newest first (src/audit.ts).
+// On top: the daily reconciliation (src/reconcile.ts) and the comments that got
+// no DM and never will without a human (dead letters).
+async function auditPage(env: Env): Promise<Response> {
+  const rows = await listAudit(env.DB, 100);
+  const fmt = (ms: number) => new Date(ms).toLocaleString();
+  const recon = await getReconcileSummary(env.DB);
+  const dead = await listDeadLetters(env.DB, 20);
+  const reconHtml = recon
+    ? `<div class="opt"><div><div class="t">Daily comment check: ${esc(recon.day)}</div><div class="d">Last 24h: ${recon.counts24h.sent} DM sent, ${recon.counts24h.queued} waiting, ${recon.counts24h.failed} failed, ${recon.counts24h.expired} expired, ${recon.counts24h.queuedOld} waiting over 6 hours. ${recon.rescued} late comment(s) rescued and answered.${
+        recon.problems.length ? ` Needs a human: ${esc(recon.problems.join(" "))}` : " Nothing needs a human."
+      }</div></div></div>`
+    : `<div class="opt"><div><div class="t">Daily comment check</div><div class="d">Has not run yet. It runs once a day from the cron.</div></div></div>`;
+  const deadHtml = dead.length
+    ? `<table><thead><tr><th>When</th><th>Who</th><th>Comment</th><th>Status</th><th>Why no DM</th></tr></thead><tbody>${dead
+        .map(
+          (d) =>
+            `<tr><td>${esc(fmt(d.created_at))}</td><td>${esc(d.username ? `@${d.username}` : d.subscriber_id)}</td><td>${esc(d.text.slice(0, 80))}</td><td>${esc(d.status)}</td><td>${esc((d.error ?? "").slice(0, 120))}</td></tr>`,
+        )
+        .join("")}</tbody></table>`
+    : `<div class="empty">No comment went without a DM in the last 7 days.</div>`;
+  const body = rows.length
+    ? `<table><thead><tr><th>When</th><th>Channel</th><th>To</th><th>Automation</th><th>Status</th><th>Detail</th></tr></thead><tbody>${rows
+        .map(
+          (r) =>
+            `<tr><td>${esc(fmt(r.created_at))}</td><td>${esc(r.channel)}</td><td>${esc(r.subscriber_id)}</td><td>${r.trigger_id ?? ""}</td><td>${esc(r.status)}</td><td>${esc(r.error ?? r.message_id ?? "")}</td></tr>`,
+        )
+        .join("")}</tbody></table>`
+    : `<div class="empty">No automatic replies logged yet.</div>`;
+  return page(
+    "Settings",
+    `<div class="card sec"><div class="ch"><div><h2>Daily comment check</h2><p>Once a day the cron counts keyword comments without a DM and rescues comments whose automation arrived late. A backlog alerts your phone.</p></div></div>${reconHtml}</div>
+<div class="card sec"><div class="ch"><div><h2>Comments without a DM</h2><p>Keyword comments that failed every retry or expired past the 7-day reply window. Answer them by hand from the Inbox or the Instagram app.</p></div></div>${deadHtml}</div>
+<div class="card sec"><div class="ch"><div><h2>Audit log</h2><p>One row per automatic reply. Query the full table in D1: see docs/AUDIT.md.</p></div></div>${body}</div>`,
+    "admin",
+    env,
+    { title: "Audit log" },
   );
 }
 
@@ -729,6 +782,7 @@ export async function saveSettings(env: Env, form: FormData): Promise<void> {
     track_links: general ? form.get("track_links") === "true" : cur.track_links,
     pause_on_manual_reply: ai ? form.get("pause_on_manual_reply") === "true" : cur.pause_on_manual_reply,
     auto_resume_hours: ai ? numOr("auto_resume_hours", cur.auto_resume_hours) : cur.auto_resume_hours,
+    kill_switch: general ? form.get("kill_switch") === "true" : cur.kill_switch,
   });
 }
 
@@ -749,6 +803,10 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
   }
   if (pathname === "/admin/ai" && req.method === "GET") return aiPage(env, who, range, now, url.searchParams.has("saved"));
   if (pathname === "/admin/contacts" && req.method === "GET") return contactsPage(env, who, url.searchParams);
+  if (pathname === "/admin/contacts/export.csv" && req.method === "GET") {
+    if (who !== "admin") return forbidden;
+    return contactsExport(env, who);
+  }
   if (pathname === "/admin/profile" && req.method === "GET") return profilePage(env, who);
   if (pathname === "/admin/help" && req.method === "GET") return helpPage(env, who);
   if (pathname === "/admin/inbox" && req.method === "GET") return inboxPage(env, who, url.searchParams, now, null, req.headers.get("X-Inbox") === "panes");
@@ -777,6 +835,10 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
     const form = await req.formData();
     await saveSettings(env, form);
     return to(form.get("section") === "ai" ? "/admin/ai?saved=1" : "/admin/settings?saved=1");
+  }
+  if (pathname === "/admin/audit" && req.method === "GET") {
+    if (who !== "admin") return forbidden;
+    return auditPage(env);
   }
 
   const m = pathname.match(/^\/admin\/inbox\/((?:g:)?\d+)(?:\/(reply|pause|resume|ai|react|tag|untag))?$/); // g: = a group chat
@@ -824,7 +886,7 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
     const rx = JSON.parse(row.reactions ?? "{}") as { lead?: string; you?: string };
     const pick = String(form.get("emoji") ?? "").slice(0, 16);
     const emoji = pick && pick !== rx.you ? pick : null;
-    const token = await db.getSetting(env.DB, "ig_token");
+    const token = await getToken(env.DB, "ig_token", env.TOKEN_ENCRYPTION_KEY);
     try {
       if (!token) throw new Error("instagram not connected");
       await react(token, lead.subscriber_id, mid, emoji);

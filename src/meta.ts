@@ -8,6 +8,11 @@
 // the new token, and a request already running on the old one finishes on it.
 
 import type { MessageUpdate, Part } from "./attachments";
+import { backoffMs, DETERMINISTIC_META_ERROR, isGetLike, isRetryableMetaError } from "./retry";
+
+const FETCH_TIMEOUT_MS = 20_000; // a Meta call that hangs this long is dead: fail it instead of burning the invocation
+const MAX_ATTEMPTS = 3; // first try + 2 retries, for safe failures only (see src/retry.ts)
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const IG_GRAPH = "https://graph.instagram.com/v26.0";
 const FB_GRAPH = "https://graph.facebook.com/v26.0";
@@ -537,16 +542,31 @@ async function call<T>(path: string, init0: RequestInit | undefined, unheld: boo
   const rel = path.replace(/^https:\/\/graph\.(instagram|facebook)\.com\/v[\d.]+/, "").replace(/^\/me(?=[/?]|$)/, unified && account && k !== "pg" ? `/${account}` : "/me");
   const now = Date.now();
   if (!unheld && holds[k].until > now) throw new Error(`instagram 429 code 4: held by FewChat until ${new Date(holds[k].until).toISOString()} (Meta's rate limit)`);
-  const res = await fetch(`${unified ? FB_GRAPH : IG_GRAPH}${rel}`, init);
-  const m = answeredBy(res.headers, k); // usage and a rate limit belong to the budget that answered
-  const eta = loginOf(k) === inUse ? await noteUsage(m, res.headers, now) : readUsage(res.headers).eta;
-  const body = (await res.json().catch(() => ({}))) as T & { message_id?: unknown; error?: { message?: string; code?: number; error_subcode?: number } };
-  if (viaPage && typeof body.message_id === "string") body.message_id = hookMid(body.message_id); // callers keep the webhooks' id
-  if (res.ok && !body.error && holds[m].strikes && holds[m].until <= now) {
-    holds[m] = { until: 0, strikes: 0 }; // it lifted: the next limit starts over at 5 minutes
-    await clearHold(m, now);
-  }
-  if (!res.ok || body.error) {
+  const url = `${unified ? FB_GRAPH : IG_GRAPH}${rel}`;
+  // Retry loop, safe failures only: a 5xx answer (Meta refused it, nothing was sent) on any method, and a
+  // network error or timeout on a read. A POST that threw is never retried: it may have gone through, and the
+  // caller (comment queue, draft, flow) decides what happens next. A rate limit is never retried: the hold
+  // below waits it out instead.
+  for (let attempt = 0; ; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(url, { ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    } catch (e) {
+      if (isGetLike(init) && isRetryableMetaError(e) && attempt + 1 < MAX_ATTEMPTS) {
+        await sleep(backoffMs(attempt));
+        continue;
+      }
+      throw e;
+    }
+    const m = answeredBy(res.headers, k); // usage and a rate limit belong to the budget that answered
+    const eta = loginOf(k) === inUse ? await noteUsage(m, res.headers, now) : readUsage(res.headers).eta;
+    const body = (await res.json().catch(() => ({}))) as T & { message_id?: unknown; error?: { message?: string; code?: number; error_subcode?: number } };
+    if (viaPage && typeof body.message_id === "string") body.message_id = hookMid(body.message_id); // callers keep the webhooks' id
+    if (res.ok && !body.error && holds[m].strikes && holds[m].until <= now) {
+      holds[m] = { until: 0, strikes: 0 }; // it lifted: the next limit starts over at 5 minutes
+      await clearHold(m, now);
+    }
+    if (res.ok && !body.error) return body;
     // Two refusals callers tell by their words, whichever way a route words them: subcode 2534037 is "not the thread
     // owner" (the retry below, the Manychat fallback in src/setter.ts) and 2534001 is "the thread does not exist"
     // (too many new conversations: the comment queue in src/comments.ts). The words are always in the message.
@@ -555,6 +575,10 @@ async function call<T>(path: string, init0: RequestInit | undefined, unheld: boo
     const why =
       sub === 2534037 && !NOT_OWNER.test(said) ? `${said} (not the thread owner)` : sub === 2534001 && !/thread does not exist/i.test(said) ? `${said} (the thread does not exist)` : said;
     const err = new Error(`instagram ${res.status}${body.error?.code ? ` code ${body.error.code}` : ""}: ${why}`);
+    if (res.status >= 500 && !RATE_LIMITED.test(err.message) && !DETERMINISTIC_META_ERROR.test(err.message) && attempt + 1 < MAX_ATTEMPTS) {
+      await sleep(backoffMs(attempt));
+      continue;
+    }
     // 2534040 = the private-replies cap, which Meta sometimes words as code 4: only comment DMs wait for that one.
     // A call that budget's hold doesn't stop (m isn't k) starts a hold but never pushes a running one further out.
     if (RATE_LIMITED.test(err.message) && body.error?.error_subcode !== 2534040 && (m === k || holds[m].until <= now)) await hold(m, now, eta);
@@ -581,7 +605,6 @@ async function call<T>(path: string, init0: RequestInit | undefined, unheld: boo
     }
     throw err;
   }
-  return body;
 }
 
 // A reply quote can only name a message by the sending login's own id.

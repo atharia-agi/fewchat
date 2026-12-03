@@ -3,9 +3,11 @@
 
 import { isTest } from "./db";
 import { alert, DB_BLIP, logError } from "./health";
+import { logAudit } from "./audit";
 import { recordBot, startCommentFlow } from "./flows";
 import { dmKeywordOwner, dmWords, MAX_TRIGGERS, moreOf, type ExtraTrigger } from "./graph";
 import { metaHeld, recentMedia, replyToComment, type MetaComment } from "./meta";
+import { isKillSwitchOn } from "./killswitch";
 import { pace, type Env } from "./setter";
 
 export interface Trigger {
@@ -144,7 +146,10 @@ export async function handleComment(db: D1Database, token: string | null, skoolL
   await matchComment(db, token, skoolLink, c, now);
 }
 
-async function matchComment(db: D1Database, token: string | null, skoolLink: string, c: MetaComment, now: number): Promise<void> {
+// Exported for the daily reconciliation (src/reconcile.ts): a comment filed as
+// 'ignored' before its automation existed gets matched again against the live
+// triggers, and sent or queued like a fresh one.
+export async function matchComment(db: D1Database, token: string | null, skoolLink: string, c: MetaComment, now: number): Promise<void> {
   await lockNextPost(db, token, now, c.media_id).catch((e) => logError(db, "next post lock", c.media_id, e, now));
   const trigger = await findTrigger(db, c);
   if (!trigger) {
@@ -172,6 +177,18 @@ async function sendCommentDm(db: D1Database, token: string | null, skoolLink: st
 
   try {
     if (!token) throw new Error("instagram not connected: open /auth/start");
+    // Kill switch: the comment waits instead of being marked 'repeat' (a null
+    // from startCommentFlow means "already ran", which is not what happened
+    // here). It retries on its own once the switch is off.
+    if (await isKillSwitchOn(db)) {
+      await db.prepare(`UPDATE comments SET status = 'queued', trigger_id = ?2, retry_at = ?3 WHERE comment_id = ?1`).bind(c.comment_id, trigger.id, now + 10 * 60_000).run();
+      const held = await db
+        .prepare(`SELECT 1 FROM audit_log WHERE subscriber_id = ?1 AND trigger_id = ?2 AND channel = 'comment_dm' AND status = 'held' AND created_at > ?3`)
+        .bind(c.lead_id, trigger.id, now - 60 * 60_000)
+        .first();
+      if (!held) await logAudit(db, { subscriber_id: c.lead_id, trigger_id: trigger.id, channel: "comment_dm", status: "held", error: "kill switch on" }, now);
+      return;
+    }
     // The flow's first message is the private reply (buttons and quick replies ride along, see flows.ts). Only a
     // tap or a reply opens the 24h window, so the rest of the flow waits for that.
     const sent = await startCommentFlow({ DB: db, SKOOL_LINK: skoolLink }, token, trigger, c.comment_id, c.lead_id, c.text, now);
@@ -225,21 +242,23 @@ const offer = (t: { keyword: string; public_reply: string | null }) =>
 // may still be looking), 8 a minute. Their queued retry stays; if the DM automation got it to them first, the retry
 // finds the flow already ran and marks itself repeat.
 const FALLBACK_REPLIES = [
-  "insta's limiting my auto DMs since so many people commented 😅 DM me {kw} and i'll send it right over",
-  "this normally hits your DMs automatically but insta's capping me rn from all the comments. DM me {kw} and it's yours",
-  "insta only lets me start so many new chats at once. if you DM me {kw} first it goes straight through",
+  "Instagram lagi membatasi DM otomatis saya karena banyak yang komen 😅 DM saya {kw} dan saya kirimkan langsung",
+  "Biasanya ini masuk DM otomatis, tapi Instagram lagi membatasi saya karena banyak komentar. DM saya {kw} dan ini jadi milik kakak",
+  "Instagram hanya mengizinkan saya memulai sekian chat baru sekaligus. Kalau kakak DM saya {kw} duluan, pesannya langsung terkirim",
+  "DM otomatisnya lagi dibatasi Instagram karena ramai yang komen. DM saya {kw} ya kak, saya kirimkan",
 ];
 export async function tellRefused(db: D1Database, token: string | null, now: number): Promise<number> {
   if (!token) return 0;
+  if (await isKillSwitchOn(db)) return 0; // kill switch: no automatic public replies either
   const { results } = await db
     .prepare(
-      `SELECT c.comment_id, c.trigger_id, t.keyword, t.public_reply FROM comments c JOIN triggers t ON t.id = c.trigger_id
+      `SELECT c.comment_id, c.subscriber_id, c.trigger_id, t.keyword, t.public_reply FROM comments c JOIN triggers t ON t.id = c.trigger_id
        WHERE c.status = 'queued' AND c.fallback_at IS NULL AND c.error LIKE '%thread does not exist%' AND c.created_at > ?1
          AND NOT EXISTS (SELECT 1 FROM flow_starts f WHERE f.trigger_id = c.trigger_id AND f.subscriber_id = c.subscriber_id AND f.status = 'sent')
        ORDER BY c.created_at DESC LIMIT 8`,
     )
     .bind(now - REPLY_WINDOW_MS)
-    .all<{ comment_id: string; trigger_id: number; keyword: string; public_reply: string | null }>();
+    .all<{ comment_id: string; subscriber_id: string; trigger_id: number; keyword: string; public_reply: string | null }>();
   if (!results.length) return 0;
   for (const id of new Set(results.map((r) => r.trigger_id))) {
     const r = results.find((x) => x.trigger_id === id)!;
@@ -250,7 +269,13 @@ export async function tellRefused(db: D1Database, token: string | null, now: num
     const kw = offer(r);
     if (kw) {
       const text = FALLBACK_REPLIES[Math.floor(Math.random() * FALLBACK_REPLIES.length)].replace("{kw}", kw.toUpperCase());
-      await replyToComment(token, r.comment_id, text).catch((e) => logError(db, "public reply", r.comment_id, e, now));
+      try {
+        await replyToComment(token, r.comment_id, text);
+        await logAudit(db, { subscriber_id: r.subscriber_id, trigger_id: r.trigger_id, channel: "public_reply", status: "sent" }, now);
+      } catch (e) {
+        await logError(db, "public reply", r.comment_id, e, now);
+        await logAudit(db, { subscriber_id: r.subscriber_id, trigger_id: r.trigger_id, channel: "public_reply", status: "failed", error: String(e) }, now);
+      }
     }
     await db.prepare(`UPDATE comments SET fallback_at = ?2 WHERE comment_id = ?1`).bind(r.comment_id, kw ? now : 0).run();
   }
@@ -285,26 +310,28 @@ export async function addDmTrigger(db: D1Database, id: number, kw: string, now: 
 // an apology: one a minute at a random second, newest first, wordings rotated, since Meta's spam rules look at volume
 // and at repeated text. Any reply error other than a deleted comment stops the backlog for a day and alerts the phone.
 const BACKLOG_REPLIES = [
-  "sorry for the wait! so many people commented that insta stopped letting me DM everyone. DM me {kw} and i'll send it over",
-  "my bad this took a minute, insta capped my DMs from all the comments. just DM me {kw} and it's yours",
-  "insta wouldn't let me DM everyone at once 😅 DM me {kw} and i'll send it straight to you",
-  "didn't forget you! too many comments came in at once, DM me {kw} and i'll send it",
+  "maaf menunggu ya kak, banyak sekali yang komen sampai Instagram berhenti mengizinkan saya DM semua orang. DM saya {kw} dan saya kirimkan",
+  "maaf agak lama, DM saya dibatasi Instagram karena banyak komentar. DM saya {kw} saja dan ini jadi milik kakak",
+  "Instagram tidak mengizinkan saya DM semua orang sekaligus 😅 DM saya {kw} dan saya kirimkan langsung",
+  "tidak lupa kok kak, komentar yang masuk terlalu banyak sekaligus. DM saya {kw} dan saya kirimkan",
+  "terima kasih sudah sabar menunggu, DM saya {kw} ya kak dan saya kirimkan langsung",
 ];
 const GONE = /does not exist|cannot be loaded|deleted/i;
 export async function tellBacklog(env: Env, token: string | null, now: number, rand = Math.random): Promise<boolean> {
   const db = env.DB;
   if (!token) return false;
+  if (await isKillSwitchOn(db)) return false; // kill switch: no automatic public replies either
   const paused = Number((await db.prepare(`SELECT value FROM settings WHERE key = 'backlog_replies_paused_until'`).first<{ value: string }>())?.value ?? 0);
   if (now < paused) return false;
   const { results } = await db
     .prepare(
-      `SELECT c.comment_id, t.keyword, t.public_reply FROM comments c JOIN triggers t ON t.id = c.trigger_id
+      `SELECT c.comment_id, c.subscriber_id, c.trigger_id, t.keyword, t.public_reply FROM comments c JOIN triggers t ON t.id = c.trigger_id
        WHERE c.status = 'queued' AND c.fallback_at = -1 AND c.created_at > ?1
          AND NOT EXISTS (SELECT 1 FROM flow_starts f WHERE f.trigger_id = c.trigger_id AND f.subscriber_id = c.subscriber_id AND f.status = 'sent')
        ORDER BY c.created_at DESC LIMIT 10`,
     )
     .bind(now - REPLY_WINDOW_MS)
-    .all<{ comment_id: string; keyword: string; public_reply: string | null }>();
+    .all<{ comment_id: string; subscriber_id: string; trigger_id: number; keyword: string; public_reply: string | null }>();
   const last = Number((await db.prepare(`SELECT value FROM settings WHERE key = 'backlog_reply_n'`).first<{ value: string }>())?.value ?? 0);
   for (const r of results) {
     const kw = offer(r);
@@ -320,13 +347,16 @@ export async function tellBacklog(env: Env, token: string | null, now: number, r
         db.prepare(`UPDATE comments SET fallback_at = ?2 WHERE comment_id = ?1`).bind(r.comment_id, now),
         db.prepare(`INSERT INTO settings (key, value) VALUES ('backlog_reply_n', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(last + 1)),
       ]);
+      await logAudit(db, { subscriber_id: r.subscriber_id, trigger_id: r.trigger_id, channel: "public_reply", status: "sent" }, now);
     } catch (e) {
       if (GONE.test(String(e))) {
         await db.prepare(`UPDATE comments SET fallback_at = 0 WHERE comment_id = ?1`).bind(r.comment_id).run();
+        await logAudit(db, { subscriber_id: r.subscriber_id, trigger_id: r.trigger_id, channel: "public_reply", status: "failed", error: String(e) }, now);
         return false;
       }
       // Our own database restarting isn't Instagram pushing back: try again next minute.
       if (DB_BLIP.test(String(e))) return false;
+      await logAudit(db, { subscriber_id: r.subscriber_id, trigger_id: r.trigger_id, channel: "public_reply", status: "failed", error: String(e) }, now);
       await db.prepare(`INSERT INTO settings (key, value) VALUES ('backlog_replies_paused_until', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(now + 24 * HOUR)).run();
       await logError(db, "backlog public reply", r.comment_id, e, now);
       await alert(env, "backlog_replies", "backlog replies stopped", `Instagram refused a public reply, so the catch-up replies are paused for 24h: ${String(e).slice(0, 300)}`, now);
@@ -347,7 +377,14 @@ export async function drainComments(db: D1Database, token: string | null, skoolL
     .prepare(`SELECT comment_id, subscriber_id, username, media_id, text FROM comments WHERE status = 'new' AND created_at < ?1 ORDER BY created_at LIMIT 20`)
     .bind(now - 90_000)
     .all<{ comment_id: string; subscriber_id: string; username: string | null; media_id: string | null; text: string }>();
-  for (const r of cut) await matchComment(db, token, skoolLink, { comment_id: r.comment_id, lead_id: r.subscriber_id, username: r.username, media_id: r.media_id, text: r.text }, now);
+  for (const r of cut) {
+    // One broken comment (a bad trigger, a database blip) never stops the rest of the pass.
+    try {
+      await matchComment(db, token, skoolLink, { comment_id: r.comment_id, lead_id: r.subscriber_id, username: r.username, media_id: r.media_id, text: r.text }, now);
+    } catch (e) {
+      await logError(db, "comment drain", r.comment_id, e, now);
+    }
+  }
   await tellRefused(db, token, now).catch((e) => logError(db, "refused comment reply", null, e, now));
   const room = Math.min(40, HOURLY_BUDGET - (await countSentLastHour(db, now)));
   if (room <= 0) return 0;
@@ -366,13 +403,20 @@ export async function drainComments(db: D1Database, token: string | null, skoolL
   for (const r of results) {
     // Meta's rate limit came back mid-pass: the rest keep their tries (and their own error) for after it.
     if (metaHeld()) break;
-    const trigger = await db.prepare(`SELECT * FROM triggers WHERE id = ?1 AND enabled = 1 AND deleted_at IS NULL`).bind(r.trigger_id).first<Trigger>();
-    if (!trigger) {
-      await db.prepare(`UPDATE comments SET status = 'ignored' WHERE comment_id = ?1`).bind(r.comment_id).run();
-      continue;
+    try {
+      const trigger = await db.prepare(`SELECT * FROM triggers WHERE id = ?1 AND enabled = 1 AND deleted_at IS NULL`).bind(r.trigger_id).first<Trigger>();
+      if (!trigger) {
+        await db.prepare(`UPDATE comments SET status = 'ignored' WHERE comment_id = ?1`).bind(r.comment_id).run();
+        continue;
+      }
+      const c: MetaComment = { comment_id: r.comment_id, lead_id: r.subscriber_id, username: r.username, media_id: r.media_id, text: r.text };
+      await sendCommentDm(db, token, skoolLink, c, trigger, r.created_at, now);
+    } catch (e) {
+      // sendCommentDm catches send failures itself; this is a database or
+      // trigger read failing around it. The comment keeps its status and its
+      // retry, and the rest of the queue still drains.
+      await logError(db, "comment drain", r.comment_id, e, now);
     }
-    const c: MetaComment = { comment_id: r.comment_id, lead_id: r.subscriber_id, username: r.username, media_id: r.media_id, text: r.text };
-    await sendCommentDm(db, token, skoolLink, c, trigger, r.created_at, now);
   }
   return results.length;
 }
